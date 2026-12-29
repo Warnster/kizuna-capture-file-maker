@@ -1,0 +1,18 @@
+# built or fetched by setup.sh
+/build/
+/third_party/
+# made by make.py: parts of your game. Never commit or share these.
+/work/
+*.nds
+*.sav
+*.dsv
+*.ram
+*.itcm
+*.kzr
+*.img
+*.idx
+*.png
+*.mp4
+*.kzs
+__pycache__/
+.DS_Store

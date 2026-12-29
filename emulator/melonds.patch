@@ -1,0 +1,622 @@
+diff --git a/src/ARM.cpp b/src/ARM.cpp
+index 3937a99..3e9a843 100644
+--- a/src/ARM.cpp
++++ b/src/ARM.cpp
+@@ -16,6 +16,7 @@
+     with melonDS. If not, see http://www.gnu.org/licenses/.
+ */
+ 
++#include <cstdlib>
+ #include <stdio.h>
+ #include <assert.h>
+ #include <algorithm>
+@@ -31,6 +32,9 @@
+ 
+ namespace melonDS
+ {
++// Kizuna file maker: every ARM9 branch target, and how long each CPU was halted
++void (*g_KzJumpHook)(u32 addr) = nullptr;
++unsigned long long g_KzHaltCycles[2] = {0, 0};
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -301,6 +305,8 @@ void ARMv5::JumpTo(u32 addr, bool restorecpsr)
+         else                addr &= ~0x1;
+     }
+ 
++    if (g_KzJumpHook) g_KzJumpHook(addr & ~1u);   // Kizuna file maker
++
+     // aging cart debug crap
+     //if (addr == 0x0201764C) printf("capture test %d: R1=%08X\n", R[6], R[1]);
+     //if (addr == 0x020175D8) printf("capture test %d: res=%08X\n", R[6], R[0]);
+@@ -589,6 +595,10 @@ void ARM::CheckGdbIncoming()
+     GdbCheckA();
+ }
+ 
++// Kizuna file maker: KZ_SLOW9=150 makes code in the DSi's extra memory (the sender) take 150% of the time: a console's bus and
++// cache are slower there than this emulator thinks.
++static const int KzSlow9 = getenv("KZ_SLOW9") ? atoi(getenv("KZ_SLOW9")) - 100 : 0;
++static int KzSlowRest = 0;
+ template <CPUExecuteMode mode>
+ void ARMv5::Execute()
+ {
+@@ -609,7 +619,7 @@ void ARMv5::Execute()
+         }
+         else
+         {
+-            NDS.ARM9Timestamp = NDS.ARM9Target;
++            { g_KzHaltCycles[0] += NDS.ARM9Target - NDS.ARM9Timestamp; NDS.ARM9Timestamp = NDS.ARM9Target; }
+             return;
+         }
+     }
+@@ -624,7 +634,7 @@ void ARMv5::Execute()
+             if ((instrAddr < FastBlockLookupStart || instrAddr >= (FastBlockLookupStart + FastBlockLookupSize))
+                 && !NDS.JIT.SetupExecutableRegion(0, instrAddr, FastBlockLookup, FastBlockLookupStart, FastBlockLookupSize))
+             {
+-                NDS.ARM9Timestamp = NDS.ARM9Target;
++                { g_KzHaltCycles[0] += NDS.ARM9Target - NDS.ARM9Timestamp; NDS.ARM9Timestamp = NDS.ARM9Target; }
+                 Log(LogLevel::Error, "ARMv5 PC in non executable region %08X\n", R[15]);
+                 return;
+             }
+@@ -647,7 +657,7 @@ void ARMv5::Execute()
+                     if ((Halted == 1 || IdleLoop) && NDS.ARM9Timestamp < NDS.ARM9Target)
+                     {
+                         Cycles = 0;
+-                        NDS.ARM9Timestamp = NDS.ARM9Target;
++                        { g_KzHaltCycles[0] += NDS.ARM9Target - NDS.ARM9Timestamp; NDS.ARM9Timestamp = NDS.ARM9Target; }
+                     }
+                     IdleLoop = 0;
+                     break;
+@@ -703,7 +713,7 @@ void ARMv5::Execute()
+             {
+                 if (Halted == 1 && NDS.ARM9Timestamp < NDS.ARM9Target)
+                 {
+-                    NDS.ARM9Timestamp = NDS.ARM9Target;
++                    { g_KzHaltCycles[0] += NDS.ARM9Target - NDS.ARM9Timestamp; NDS.ARM9Timestamp = NDS.ARM9Target; }
+                 }
+                 break;
+             }
+@@ -716,6 +726,7 @@ void ARMv5::Execute()
+ 
+         }
+ 
++        if (KzSlow9 && (R[15] >> 20) == 0x030) { KzSlowRest += Cycles * KzSlow9; Cycles += KzSlowRest / 100; KzSlowRest %= 100; }
+         NDS.ARM9Timestamp += Cycles;
+         Cycles = 0;
+     }
+@@ -749,7 +760,7 @@ void ARMv4::Execute()
+         }
+         else
+         {
+-            NDS.ARM7Timestamp = NDS.ARM7Target;
++            { g_KzHaltCycles[1] += NDS.ARM7Target - NDS.ARM7Timestamp; NDS.ARM7Timestamp = NDS.ARM7Target; }
+             return;
+         }
+     }
+@@ -764,7 +775,7 @@ void ARMv4::Execute()
+             if ((instrAddr < FastBlockLookupStart || instrAddr >= (FastBlockLookupStart + FastBlockLookupSize))
+                 && !NDS.JIT.SetupExecutableRegion(1, instrAddr, FastBlockLookup, FastBlockLookupStart, FastBlockLookupSize))
+             {
+-                NDS.ARM7Timestamp = NDS.ARM7Target;
++                { g_KzHaltCycles[1] += NDS.ARM7Target - NDS.ARM7Timestamp; NDS.ARM7Timestamp = NDS.ARM7Target; }
+                 Log(LogLevel::Error, "ARMv4 PC in non executable region %08X\n", R[15]);
+                 return;
+             }
+@@ -786,7 +797,7 @@ void ARMv4::Execute()
+                     if ((Halted == 1 || IdleLoop) && NDS.ARM7Timestamp < NDS.ARM7Target)
+                     {
+                         Cycles = 0;
+-                        NDS.ARM7Timestamp = NDS.ARM7Target;
++                        { g_KzHaltCycles[1] += NDS.ARM7Target - NDS.ARM7Timestamp; NDS.ARM7Timestamp = NDS.ARM7Target; }
+                     }
+                     IdleLoop = 0;
+                     break;
+@@ -837,7 +848,7 @@ void ARMv4::Execute()
+             {
+                 if (Halted == 1 && NDS.ARM7Timestamp < NDS.ARM7Target)
+                 {
+-                    NDS.ARM7Timestamp = NDS.ARM7Target;
++                    { g_KzHaltCycles[1] += NDS.ARM7Target - NDS.ARM7Timestamp; NDS.ARM7Timestamp = NDS.ARM7Target; }
+                 }
+                 break;
+             }
+diff --git a/src/CP15.cpp b/src/CP15.cpp
+index 9fa0281..76cf9a9 100644
+--- a/src/CP15.cpp
++++ b/src/CP15.cpp
+@@ -469,10 +469,7 @@ void ARMv5::CP15Write(u32 id, u32 val)
+         {
+             u32 diff = PU_DataCacheable ^ val;
+             PU_DataCacheable = val;
+-            for (u32 i = 0; i < 8; i++)
+-            {
+-                if (diff & (1<<i)) UpdatePURegion(i);
+-            }
++            if (diff) UpdatePURegions(true);   // Kizuna file maker: redoing one region alone let it win over higher ones inside it
+         }
+         return;
+ 
+@@ -480,10 +477,7 @@ void ARMv5::CP15Write(u32 id, u32 val)
+         {
+             u32 diff = PU_CodeCacheable ^ val;
+             PU_CodeCacheable = val;
+-            for (u32 i = 0; i < 8; i++)
+-            {
+-                if (diff & (1<<i)) UpdatePURegion(i);
+-            }
++            if (diff) UpdatePURegions(true);   // Kizuna file maker: redoing one region alone let it win over higher ones inside it
+         }
+         return;
+ 
+@@ -492,10 +486,7 @@ void ARMv5::CP15Write(u32 id, u32 val)
+         {
+             u32 diff = PU_DataCacheWrite ^ val;
+             PU_DataCacheWrite = val;
+-            for (u32 i = 0; i < 8; i++)
+-            {
+-                if (diff & (1<<i)) UpdatePURegion(i);
+-            }
++            if (diff) UpdatePURegions(true);   // Kizuna file maker: redoing one region alone let it win over higher ones inside it
+         }
+         return;
+ 
+@@ -815,6 +806,8 @@ u32 ARMv5::CodeRead32(u32 addr, bool branch)
+ }
+ 
+ 
++void (*g_KzGfxWriteHook)(u32 addr) = nullptr;   // Kizuna file maker: CPU writes to video memory
++#define KZ_GFX(a) do { if (g_KzGfxWriteHook && ((a) >> 24) == 6) g_KzGfxWriteHook(a); } while (0)
+ void ARMv5::DataRead8(u32 addr, u32* val)
+ {
+     if (!(PU_Map[addr>>12] & 0x01))
+@@ -923,6 +916,7 @@ void ARMv5::DataRead32S(u32 addr, u32* val)
+ 
+ void ARMv5::DataWrite8(u32 addr, u8 val)
+ {
++    KZ_GFX(addr);
+     if (!(PU_Map[addr>>12] & 0x02))
+     {
+         DataAbort();
+@@ -951,6 +945,7 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
+ 
+ void ARMv5::DataWrite16(u32 addr, u16 val)
+ {
++    KZ_GFX(addr);
+     if (!(PU_Map[addr>>12] & 0x02))
+     {
+         DataAbort();
+@@ -981,6 +976,7 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
+ 
+ void ARMv5::DataWrite32(u32 addr, u32 val)
+ {
++    KZ_GFX(addr);
+     if (!(PU_Map[addr>>12] & 0x02))
+     {
+         DataAbort();
+@@ -1011,6 +1007,7 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
+ 
+ void ARMv5::DataWrite32S(u32 addr, u32 val)
+ {
++    KZ_GFX(addr);
+     addr &= ~3;
+ 
+     if (addr < ITCMSize)
+diff --git a/src/DMA.cpp b/src/DMA.cpp
+index b154273..1869c53 100644
+--- a/src/DMA.cpp
++++ b/src/DMA.cpp
+@@ -552,11 +552,13 @@ u32 DMA::UnitTimings7_32(bool burststart)
+     }
+ }
+ 
++bool g_KzInDma = false;   // Kizuna file maker: an ARM9 DMA is writing, not the CPU
+ void DMA::Run9()
+ {
+     if (NDS.ARM9Timestamp >= NDS.ARM9Target) return;
+ 
+     Executing = true;
++    g_KzInDma = true;
+ 
+     // add NS penalty for first accesses in burst
+     bool burststart = (Running == 2);
+@@ -597,6 +599,7 @@ void DMA::Run9()
+         }
+     }
+ 
++    g_KzInDma = false;
+     Executing = false;
+     Stall = false;
+ 
+diff --git a/src/DSi.cpp b/src/DSi.cpp
+index 4a3f15a..8ef4c14 100644
+--- a/src/DSi.cpp
++++ b/src/DSi.cpp
+@@ -1130,7 +1130,9 @@ void DSi::StopNDMAs(u32 cpu, u32 mode)
+ void DSi::StopDMAs(u32 cpu, u32 mode)
+ {
+     NDS::StopDMAs(cpu, mode);
+-    StopNDMAs(cpu, mode);
++    // Kizuna file maker: translate the DS DMA mode to its NDMA one, as CheckDMAs does. The DS mode went through as it was, so the
++    // end-of-frame stop of DS mode 4 (display FIFO) also stopped NDMA mode 4 (the card): NDMA card writes died at line 192.
++    StopNDMAs(cpu, NDMAModes[mode]);
+ }
+ 
+ void DSi::CheckDMAs(u32 cpu, u32 mode)
+diff --git a/src/GPU.cpp b/src/GPU.cpp
+index b695ee9..51d2a88 100644
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -388,8 +388,11 @@ u32 GPU::Read32(u32 addr)
+     return 0;
+ }
+ 
++void (*g_KzGpuRegHook)(u32 addr) = nullptr;   // Kizuna file maker: writes to registers that belong to neither 2D engine
++static inline void KzGpuReg(u32 a) { u32 o = a & 0xFFFFEFFF; if (g_KzGpuRegHook && (o == 0x0400006C || o == 0x0400006D || a == 0x04000304)) g_KzGpuRegHook(a); }
+ void GPU::Write8(u32 addr, u8 val)
+ {
++    KzGpuReg(addr);
+     switch (addr)
+     {
+         case 0x04000004:
+@@ -450,6 +453,7 @@ void GPU::Write8(u32 addr, u8 val)
+ 
+ void GPU::Write16(u32 addr, u16 val)
+ {
++    KzGpuReg(addr);
+     switch (addr)
+     {
+         case 0x04000004:
+@@ -488,6 +492,7 @@ void GPU::Write16(u32 addr, u16 val)
+ 
+ void GPU::Write32(u32 addr, u32 val)
+ {
++    KzGpuReg(addr);
+     switch (addr)
+     {
+         case 0x04000004:
+@@ -1138,6 +1143,7 @@ void GPU::StartFrame() noexcept
+     StartScanline(0);
+ }
+ 
++void (*g_KzLineHook)(GPU*, u32 line) = nullptr;   // kzview: apply the writes the game made at this line
+ void GPU::StartHBlank(u32 line) noexcept
+ {
+     DispStat[0] |= (1<<1);
+@@ -1248,6 +1254,7 @@ void GPU::StartScanline(u32 line) noexcept
+         VCount &= 0x1FF;
+     }
+ 
++    if (g_KzLineHook) g_KzLineHook(this, VCount);
+     GPU2D_A.UpdateWindows(VCount);
+     GPU2D_B.UpdateWindows(VCount);
+ 
+diff --git a/src/GPU2D.cpp b/src/GPU2D.cpp
+index 3c9e116..3df9b7a 100644
+--- a/src/GPU2D.cpp
++++ b/src/GPU2D.cpp
+@@ -258,8 +258,10 @@ u32 GPU2D::Read32(u32 addr)
+     return Read16(addr) | (Read16(addr+2) << 16);
+ }
+ 
++void (*g_Kz2DWriteHook)(GPU2D*, u32 addr) = nullptr;   // Kizuna file maker: who writes the 2D registers
+ void GPU2D::Write8(u32 addr, u8 val)
+ {
++    if (g_Kz2DWriteHook) g_Kz2DWriteHook(this, addr);
+     switch (addr & 0x00000FFF)
+     {
+     case 0x000:
+@@ -364,6 +366,7 @@ void GPU2D::Write8(u32 addr, u8 val)
+ 
+ void GPU2D::Write16(u32 addr, u16 val)
+ {
++    if (g_Kz2DWriteHook) g_Kz2DWriteHook(this, addr);
+     switch (addr & 0x00000FFF)
+     {
+     case 0x000:
+@@ -497,6 +500,7 @@ void GPU2D::Write16(u32 addr, u16 val)
+ 
+ void GPU2D::Write32(u32 addr, u32 val)
+ {
++    if (g_Kz2DWriteHook) g_Kz2DWriteHook(this, addr);
+     switch (addr & 0x00000FFF)
+     {
+     case 0x000:
+diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
+index 3272a34..4b26873 100644
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -28,6 +28,8 @@
+ 
+ namespace melonDS
+ {
++void (*g_KzGxWriteHook)(GPU3D*, u32 addr) = nullptr;   // Kizuna file maker: who writes the 3D hardware
++GPU3D* g_KzGxNoRun = nullptr;                          // kzview: it alone advances this 3D engine
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -2357,6 +2359,7 @@ void GPU3D::FinishWork(s32 cycles) noexcept
+ 
+ void GPU3D::Run() noexcept
+ {
++    if (this == g_KzGxNoRun) { Timestamp = NDS.ARM9Timestamp >> NDS.ARM9ClockShift; return; }
+     if (!GeometryEnabled || FlushRequest ||
+         (CmdPIPE.IsEmpty() && !(GXStat & (1<<27))))
+     {
+@@ -2685,6 +2688,7 @@ u32 GPU3D::Read32(u32 addr) noexcept
+ 
+ void GPU3D::Write8(u32 addr, u8 val) noexcept
+ {
++    if (g_KzGxWriteHook) g_KzGxWriteHook(this, addr);
+     if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
+     if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
+ 
+@@ -2735,6 +2739,7 @@ void GPU3D::Write8(u32 addr, u8 val) noexcept
+ 
+ void GPU3D::Write16(u32 addr, u16 val) noexcept
+ {
++    if (g_KzGxWriteHook) g_KzGxWriteHook(this, addr);
+     if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
+     if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
+ 
+@@ -2822,6 +2827,7 @@ void GPU3D::Write16(u32 addr, u16 val) noexcept
+ 
+ void GPU3D::Write32(u32 addr, u32 val) noexcept
+ {
++    if (g_KzGxWriteHook) g_KzGxWriteHook(this, addr);
+     if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
+     if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
+ 
+diff --git a/src/NDSCart.cpp b/src/NDSCart.cpp
+index 35394c9..002e2e4 100644
+--- a/src/NDSCart.cpp
++++ b/src/NDSCart.cpp
+@@ -16,6 +16,7 @@
+     with melonDS. If not, see http://www.gnu.org/licenses/.
+ */
+ 
++#include <cstdlib>
+ #include <string.h>
+ #include <inttypes.h>
+ #include <assert.h>
+@@ -38,6 +39,9 @@
+ 
+ namespace melonDS
+ {
++// Kizuna file maker: KZ_SLOWCARD=150 makes every card transfer take 150% of the time
++static u32 KzCard(u32 cycles) { static const u32 pct = getenv("KZ_SLOWCARD") ? atoi(getenv("KZ_SLOWCARD")) : 100; return cycles * pct / 100; }
++
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -198,6 +202,7 @@ void NDSCartSlot::Key2_Encrypt(const u8* data, u32 len) noexcept
+ }
+ 
+ 
++u64 NDSCartSlot::KzTime() const noexcept { return NDS.ARM9Timestamp >> NDS.ARM9ClockShift; }
+ NDSCartSlot::NDSCartSlot(melonDS::NDS& nds, u32 num, std::unique_ptr<CartCommon>&& rom) noexcept
+ : NDS(nds), Num(num)
+ {
+@@ -818,9 +823,9 @@ void NDSCartSlot::Interface::WriteROMCnt(u32 val, u32 mask)
+     if (!(ROMCnt & (1<<30)))
+     {
+         if (datasize == 0)
+-            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * cmddelay, ROMTransfer_End, 0);
++            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * cmddelay), ROMTransfer_End, 0);
+         else
+-            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * (cmddelay + 4), ROMTransfer_ReceiveData, 0);
++            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * (cmddelay + 4)), ROMTransfer_ReceiveData, 0);
+     }
+     else
+     {
+@@ -841,9 +846,9 @@ void NDSCartSlot::Interface::WriteROMCnt(u32 val, u32 mask)
+         RaiseDRQ();
+ 
+         if (datasize == 0)
+-            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * cmddelay, ROMTransfer_End, 0);
++            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * cmddelay), ROMTransfer_End, 0);
+         else
+-            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * cmddelay, ROMTransfer_SendData, 0);
++            Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * cmddelay), ROMTransfer_SendData, 0);
+     }
+ }
+ 
+@@ -890,7 +895,7 @@ void NDSCartSlot::Interface::ROMAdvanceReceive()
+     if (!(ROMTransferPos & 0x1FF))
+         delay += ((ROMCnt >> 16) & 0x3F);
+ 
+-    Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * delay, ROMTransfer_ReceiveData, 0);
++    Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * delay), ROMTransfer_ReceiveData, 0);
+ }
+ 
+ void NDSCartSlot::Interface::ROMSendData(u32 param)
+@@ -934,10 +939,10 @@ void NDSCartSlot::Interface::ROMAdvanceSend()
+         if (!(ROMTransferPos & 0x1FF))
+             delay += ((ROMCnt >> 16) & 0x3F);
+ 
+-        Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * delay, ROMTransfer_SendData, 0);
++        Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * delay), ROMTransfer_SendData, 0);
+     }
+     else
+-        Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * delay, ROMTransfer_End, 0);
++        Parent.NDS.ScheduleEvent(ROMTransferEvent, false, KzCard(xfercycle * delay), ROMTransfer_End, 0);
+ }
+ 
+ void NDSCartSlot::Interface::ROMEndTransfer(u32 param)
+diff --git a/src/NDSCart.h b/src/NDSCart.h
+index d61806f..02f9c6c 100644
+--- a/src/NDSCart.h
++++ b/src/NDSCart.h
+@@ -67,6 +67,7 @@ class NDSCartSlot
+ {
+ public:
+     explicit NDSCartSlot(melonDS::NDS& nds, u32 num, std::unique_ptr<CartCommon>&& rom = nullptr) noexcept;
++    u64 KzTime() const noexcept;      // Kizuna file maker: 33.5 MHz ticks
+     ~NDSCartSlot() noexcept;
+     void Reset() noexcept;
+     void DoSavestate(Savestate* file) noexcept;
+diff --git a/src/NDSCart/CartHomebrew.cpp b/src/NDSCart/CartHomebrew.cpp
+index ab53126..59eb62f 100644
+--- a/src/NDSCart/CartHomebrew.cpp
++++ b/src/NDSCart/CartHomebrew.cpp
+@@ -19,6 +19,7 @@
+ #include "CartHomebrew.h"
+ #include "../NDS.h"
+ #include "melonDLDI.h"
++#include "KzDspico.h"   // Kizuna file maker: the DSpico flashcart's own commands
+ 
+ // CartHomebrew: high-level "flashcart" for homebrew ROMs
+ // implements simple SD card access commands, which are used by the melonDS DLDI driver
+@@ -91,6 +92,7 @@ void CartHomebrew::ROMCommandStart(NDSCart::NDSCartSlot& cartslot, const u8* cmd
+     if (CmdEncMode != 2) return CartSD::ROMCommandStart(cartslot, cmd);
+ 
+     memcpy(ROMCmd, cmd, 8);
++    if (KzDspicoStart(cmd, SD ? &*SD : nullptr, cartslot.KzTime())) return;
+ 
+     switch (ROMCmd[0])
+     {
+@@ -115,6 +117,7 @@ u32 CartHomebrew::ROMCommandReceive()
+     if (ResetState) return 0;
+     if (CmdEncMode != 2) return CartSD::ROMCommandReceive();
+ 
++    { u32 v; if (KzDspicoReceive(ROMCmd[0], SD ? &*SD : nullptr, v)) return v; }
+     switch (ROMCmd[0])
+     {
+     case 0xC0:
+@@ -140,6 +143,7 @@ void CartHomebrew::ROMCommandTransmit(u32 val)
+     if (ResetState) return;
+     if (CmdEncMode != 2) return CartSD::ROMCommandTransmit(val);
+ 
++    if (KzDspicoTransmit(ROMCmd[0], SD ? &*SD : nullptr, val)) return;
+     switch (ROMCmd[0])
+     {
+     case 0xC1:
+diff --git a/src/NDSCart/KzDspico.h b/src/NDSCart/KzDspico.h
+new file mode 100644
+index 0000000..b48ab54
+--- /dev/null
++++ b/src/NDSCart/KzDspico.h
+@@ -0,0 +1,124 @@
++// KzDspico.h: a DSpico flashcart with the Kizuna capture firmware, for melonDS's homebrew cart. Part of the Kizuna file maker.
++// Copyright 2026 Kizuna. GPL-3.0-or-later, like melonDS.
++//
++// Card commands answered here:
++//   E3 + sector, E4, E5        read the SD card: start, ready?, 512 bytes (the next sector follows)
++//   F6 E1 0D 9B + sector       write 512 bytes to the SD card
++//   B7                         the firmware's information page ("KZCAP1", version 2, capability bit 0: packets)
++//   ED                         status: 4B, version, packets taken, free packet slots, port open, ready
++//   EF .. .. piece lenH lenL   512 bytes of a packet for the USB cable. The very first EF only switches packets on.
++// Settings (environment):
++//   KZ_CAP_OUT=FOLDER          every packet goes to FOLDER/ef.stream: u16 length, then its bytes
++//   KZ_EF_RATE=KB/s            speed of the USB cable behind the 16 packet slots; without it room is never short
++//   KZ_USB_PLAN="FRAME:RATE:OPEN,..."  changes the cable during the run: from that frame on RATE KB/s, port open (1) or not (0)
++#pragma once
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++namespace melonDS::NDSCart
++{
++static struct
++{
++    u32 sector, pos; u8 buf[512];                                  // SD card
++    u32 infoPos;
++    u64 now, last; double budget; u32 queue[16], queued, lost;     // USB cable
++    bool on, drop, bad, half; u32 piece, len, at, taken; u8 packet[1024];
++} Dp;
++
++static const double* DpPlan()
++{
++    static double cur[2]; static const char* next = getenv("KZ_USB_PLAN"); static bool any = false; unsigned f; double r; int open, n;
++    while (next && *next && sscanf(next, "%u:%lf:%d%n", &f, &r, &open, &n) == 3 && Dp.now >= (u64)f * 560190)
++    {
++        any = true; cur[0] = r > 0 ? r * 1024 : 0.001; cur[1] = open; next += n; if (*next == ',') next++;
++        printf("KZEF plan: frame %u, %g KB/s, port %s\n", f, r, open ? "open" : "closed");
++    }
++    return any ? cur : nullptr;
++}
++static double DpRate() { if (auto p = DpPlan()) return p[0]; static const double r = getenv("KZ_EF_RATE") ? atof(getenv("KZ_EF_RATE")) * 1024 : 0; return r; }
++static bool DpOpen() { auto p = DpPlan(); return !p || p[1] != 0; }
++static void DpUsb()
++{
++    Dp.budget += (Dp.now - Dp.last) * DpRate() / 33513982.0; Dp.last = Dp.now;
++    u32 n = 0; while (n < Dp.queued && Dp.budget >= Dp.queue[n]) Dp.budget -= Dp.queue[n++];
++    for (u32 i = n; i < Dp.queued; i++) Dp.queue[i - n] = Dp.queue[i];
++    Dp.queued -= n; if (!Dp.queued && Dp.budget > 64) Dp.budget = 64;          // an idle cable does not save up time
++}
++static u32 DpStatus()
++{
++    u32 room = 4;                                                              // before packets are switched on
++    if (Dp.on) { room = 15; if (DpRate() > 0) { DpUsb(); room = 16 - Dp.queued > 15 ? 15 : 16 - Dp.queued; } }
++    return 0x4B020000u | ((Dp.taken & 0xFF) << 8) | (room << 4) | (DpOpen() ? 2 : 0) | (Dp.on && DpOpen() && room ? 1 : 0);
++}
++static void DpPacketPiece()
++{
++    if (Dp.drop || !DpOpen()) { printf("KZEF dropped a packet: %s\n", Dp.drop ? "it switched packets on" : "port closed"); return; }
++    if (Dp.piece == 0 && Dp.len > 512) { Dp.half = true; return; }
++    if (Dp.piece == 1 && !Dp.half) return;
++    Dp.half = false;
++    if (DpRate() > 0)
++    {
++        DpUsb(); if (Dp.queued >= 16) { if (Dp.lost++ < 5) printf("KZEF LOST a packet: no room\n"); return; }
++        Dp.queue[Dp.queued++] = Dp.len;
++    }
++    Dp.taken++;
++    if (const char* dir = getenv("KZ_CAP_OUT"))
++        if (FILE* f = fopen((std::string(dir) + "/ef.stream").c_str(), Dp.taken == 1 ? "wb" : "ab"))
++        { u8 h[2] = { (u8)Dp.len, (u8)(Dp.len >> 8) }; fwrite(h, 1, 2, f); fwrite(Dp.packet, 1, Dp.len, f); fclose(f); }
++    if (Dp.taken <= 3 || Dp.taken % 1000 == 0) printf("KZEF %u packets (last %u bytes)\n", Dp.taken, Dp.len);
++}
++
++// Each returns true when the command was a DSpico one and is dealt with.
++static bool KzDspicoStart(const u8* cmd, FATStorage* sd, u64 now)
++{
++    switch (cmd[0])
++    {
++    case 0xE3: case 0xF6:
++        Dp.sector = (cmd[4] << 24) | (cmd[5] << 16) | (cmd[6] << 8) | cmd[7]; Dp.pos = 0;
++        if (cmd[0] == 0xE3 && sd) sd->ReadSectors(Dp.sector, 1, Dp.buf);
++        return true;
++    case 0xE4: case 0xE5: Dp.pos = 0; return true;
++    case 0xB7: Dp.infoPos = 0; return true;
++    case 0xED: Dp.now = now; return true;
++    case 0xEF:
++        Dp.now = now; Dp.drop = !Dp.on; Dp.on = true;
++        Dp.piece = cmd[3]; Dp.len = (cmd[4] << 8) | cmd[5]; Dp.at = Dp.piece == 1 ? 512 : 0;
++        Dp.bad = Dp.piece > 1 || Dp.len < 8 || Dp.len > 1024;                  // a hello or a bad length: data thrown away
++        return true;
++    }
++    return false;
++}
++static bool KzDspicoReceive(u8 cmd, FATStorage* sd, u32& v)
++{
++    static const u32 page[6] = { 0x41435A4B, 0x00003150, 2, 192, 512, 1 };
++    switch (cmd)
++    {
++    case 0xB7: v = Dp.infoPos < 6 ? page[Dp.infoPos] : 0; Dp.infoPos++; return true;
++    case 0xE4: v = 1; return true;
++    case 0xE5:
++        memcpy(&v, &Dp.buf[Dp.pos], 4); Dp.pos += 4;
++        if (Dp.pos >= 512) { Dp.pos = 0; Dp.sector++; if (sd) sd->ReadSectors(Dp.sector, 1, Dp.buf); }
++        return true;
++    case 0xED: v = DpStatus(); return true;
++    case 0xEF: case 0xE3: case 0xF6: v = 0xFFFFFFFF; return true;
++    }
++    return false;
++}
++static bool KzDspicoTransmit(u8 cmd, FATStorage* sd, u32 val)
++{
++    if (cmd == 0xF6)
++    {
++        if (Dp.pos < 512) { memcpy(&Dp.buf[Dp.pos], &val, 4); Dp.pos += 4; if (Dp.pos == 512 && sd && !sd->IsReadOnly()) sd->WriteSectors(Dp.sector, 1, Dp.buf); }
++        return true;
++    }
++    if (cmd != 0xEF) return false;
++    if (!Dp.bad && Dp.at < 1024)
++    {
++        memcpy(&Dp.packet[Dp.at], &val, 4); Dp.at += 4;
++        if (Dp.at == (Dp.piece == 1 ? 1024u : 512u)) DpPacketPiece();
++    }
++    return true;
++}
++}

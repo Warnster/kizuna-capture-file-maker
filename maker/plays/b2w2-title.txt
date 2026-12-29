@@ -1,0 +1,17 @@
+run 600
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150

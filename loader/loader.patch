@@ -1,0 +1,2189 @@
+diff --git a/Makefile.arm7 b/Makefile.arm7
+index 3215c73..580d207 100644
+--- a/Makefile.arm7
++++ b/Makefile.arm7
+@@ -21,6 +21,9 @@ BINDIRS		:=
+ # ---------------------------
+ 
+ DEFINES		:= -DLIBTWL_ARM7 -DARM7
++ifeq ($(KZ_REDRAW),1)
++DEFINES		+= -DKZ_REDRAW
++endif
+ 
+ # Libraries
+ # ---------
+diff --git a/Makefile.arm9 b/Makefile.arm9
+index ba6d1c9..5f438d5 100644
+--- a/Makefile.arm9
++++ b/Makefile.arm9
+@@ -25,6 +25,9 @@ AUDIODIRS	:=
+ PLATFORM	?= DSPICO
+ 
+ DEFINES		:= -DLIBTWL_ARM9 -DARM9 -DPICO_LOADER_TARGET_$(PLATFORM)
++ifeq ($(KZ_REDRAW),1)
++DEFINES		+= -DKZ_REDRAW
++endif
+ 
+ # Libraries
+ # ---------
+diff --git a/arm7/source/fat/diskio.cpp b/arm7/source/fat/diskio.cpp
+index 4df7566..82e45b4 100644
+--- a/arm7/source/fat/diskio.cpp
++++ b/arm7/source/fat/diskio.cpp
+@@ -87,6 +87,46 @@ extern "C" DSTATUS disk_initialize (
+ 
+ 
+ 
++// Kizuna: single-sector reads and writes on the DLDI drive are checked. FatFs reads and writes its FAT and
++// directory sectors one at a time, and a wrong one written back loses directory entries. A read counts only once two
++// reads in a row agree; an all-FF read, which is also what a card answer that came too late looks like, only once four
++// do. A write is read back that way and written again until it matches. Multi-sector reads (rom data) are not checked.
++static u8 sKzCheckBuffer[2][512] alignas(32);
++
++static bool kzIsAllFF(const u8* p)
++{
++    for (int i = 0; i < 512; i++)
++        if (p[i] != 0xFF)
++            return false;
++    return true;
++}
++
++static bool kzReadAgreed(BYTE* buff, DWORD sector)
++{
++    int agree = 0;
++    BYTE* cur = buff;
++    BYTE* prev = sKzCheckBuffer[0];
++    for (int t = 0; t < 32; t++)
++    {
++        dldi_readSectors(cur, sector, 1);
++        if (t > 0 && memcmp(cur, prev, 512) == 0)
++        {
++            if (++agree >= (kzIsAllFF(cur) ? 3 : 1))
++            {
++                if (cur != buff)
++                    memcpy(buff, cur, 512);
++                return true;
++            }
++        }
++        else
++        {
++            agree = 0;
++        }
++        BYTE* t2 = prev; prev = cur; cur = t2;
++    }
++    return false;
++}
++
+ /*-----------------------------------------------------------------------*/
+ /* Read Sector(s)                                                        */
+ /*-----------------------------------------------------------------------*/
+@@ -100,6 +140,8 @@ extern "C" DRESULT disk_read (
+ {
+     if (pdrv == DEV_FAT)
+     {
++        if (count == 1)
++            return kzReadAgreed(buff, sector) ? RES_OK : RES_ERROR;
+         dldi_readSectors(buff, sector, count);
+         return RES_OK;
+     }
+@@ -152,8 +194,18 @@ extern "C" DRESULT disk_write (
+ {
+     if (pdrv == DEV_FAT)
+     {
+-        dldi_writeSectors(buff, sector, count);
+-        return RES_OK;
++        if (count != 1)
++        {
++            dldi_writeSectors(buff, sector, count);
++            return RES_OK;
++        }
++        for (int t = 0; t < 8; t++)
++        {
++            dldi_writeSectors(buff, sector, 1);
++            if (kzReadAgreed(sKzCheckBuffer[1], sector) && memcmp(sKzCheckBuffer[1], buff, 512) == 0)
++                return RES_OK;
++        }
++        return RES_ERROR;
+     }
+     else if (Environment::IsDsiMode() && pdrv == DEV_SD)
+     {
+diff --git a/arm7/source/fat/dldi.cpp b/arm7/source/fat/dldi.cpp
+index 76b8b39..3eac222 100644
+--- a/arm7/source/fat/dldi.cpp
++++ b/arm7/source/fat/dldi.cpp
+@@ -23,6 +23,51 @@ static bool writeSectorsWithPatchCode(u32 sector, u32 count, const void* buffer)
+     return true;
+ }
+ 
++// Kizuna: the DSpico DLDI driver the launcher hands over takes any nonzero E4 answer as "ready"
++// (bl e4; cmp r0, #0; beq ...). An E4 that the card did not answer in time reads FFFFFFFF, so the driver went on to
++// read a sector that was not in the card's buffer yet, or to the next write while the last one was not done, with no
++// error: wrong FAT and directory sectors were written back to the card. Here every such test becomes "ready only on 1"
++// (cmp r0, #1; bne ...), in the copy the loader uses itself and patches into homebrew. Only a driver with the 'PICO'
++// magic whose E4 function and tests look exactly as expected is changed. Returns the number of tests changed.
++static int kzStrictDspicoE4(dldi_header_t* driver, u32 size)
++{
++    if (driver->driverMagic != 0x4F434950) // 'PICO'
++        return 0;
++    u32* words = (u32*)driver;
++    u32 count = size / 4;
++    u32 base = driver->driverStartAddress;
++    u32 e4Func = 0;
++    for (u32 i = sizeof(dldi_header_t) / 4 + 1; i < count; i++)
++    {
++        // push {...}; mov r3, #0xE4: the function that sends E4 and returns its answer word
++        if (words[i] == 0xE3A030E4 && (words[i - 1] >> 16) == 0xE92D)
++        {
++            if (e4Func)
++                return 0; // more than one: not the driver this was written for
++            e4Func = base + (i - 1) * 4;
++        }
++    }
++    if (!e4Func)
++        return 0;
++    int changed = 0;
++    for (u32 i = sizeof(dldi_header_t) / 4; i + 2 < count; i++)
++    {
++        u32 bl = words[i];
++        if ((bl >> 24) != 0xEB)
++            continue;
++        s32 offset = (s32)(bl << 8) >> 6;
++        if (base + i * 4 + 8 + offset != e4Func)
++            continue;
++        if (words[i + 1] == 0xE3500000 && (words[i + 2] >> 24) == 0x0A) // cmp r0, #0; beq
++        {
++            words[i + 1] = 0xE3500001;                                  // cmp r0, #1
++            words[i + 2] = (words[i + 2] & 0x00FFFFFF) | 0x1A000000;     // bne, same target
++            changed++;
++        }
++    }
++    return changed;
++}
++
+ bool dldi_init()
+ {
+     auto driver = (const dldi_header_t*)gLoaderHeader.dldiDriver;
+@@ -60,6 +105,9 @@ bool dldi_init()
+         }
+ 
+         memcpy(sDldiBuffer, driver, driverSize);
++        int strictE4 = kzStrictDspicoE4((dldi_header_t*)sDldiBuffer, driverSize);
++        if (strictE4)
++            LOG_DEBUG("DSpico DLDI: %d E4 tests made strict\n", strictE4);
+ 
+         sDldiDriver.Relocate();
+         sDldiDriver.PrepareForUse();
+diff --git a/arm7/source/fat/ffconf.h b/arm7/source/fat/ffconf.h
+index 3ec2e16..5d00481 100644
+--- a/arm7/source/fat/ffconf.h
++++ b/arm7/source/fat/ffconf.h
+@@ -46,7 +46,7 @@
+ /* This option switches fast seek function. (0:Disable or 1:Enable) */
+ 
+ 
+-#define FF_USE_EXPAND	0
++#define FF_USE_EXPAND	1	// Kizuna: new card saves are allocated contiguous (CardSaveFile.cpp)
+ /* This option switches f_expand function. (0:Disable or 1:Enable) */
+ 
+ 
+diff --git a/arm7/source/loader/CardSaveArranger.cpp b/arm7/source/loader/CardSaveArranger.cpp
+index 5940134..2fcb85c 100644
+--- a/arm7/source/loader/CardSaveArranger.cpp
++++ b/arm7/source/loader/CardSaveArranger.cpp
+@@ -1,11 +1,11 @@
+ #include "common.h"
+-#include <algorithm>
+ #include <string.h>
+ #include "SaveList.h"
+ #include "SaveListFactory.h"
+ #include "fileInfo.h"
+ #include "gameCode.h"
+ #include "CardSaveArranger.h"
++#include "CardSaveFile.h"
+ 
+ #define SAVE_LIST_PATH      "/_pico/savelist.bin"
+ #define DEFAULT_SAVE_SIZE   (512 * 1024)
+@@ -53,54 +53,17 @@ bool CardSaveArranger::SetupCardSave(const nds_header_ntr_t* header, const TCHAR
+ 
+     auto file = std::make_unique<FIL>();
+     LOG_DEBUG("Save file: %s\n", savePath);
+-    if (f_open(file.get(), savePath, FA_OPEN_ALWAYS | FA_READ | FA_WRITE) != FR_OK)
++    card_save_file_state_t state;
++    FRESULT result = OpenAndExpandCardSaveFile(file.get(), savePath, saveSize, SAVE_FILL_VALUE, &state);
++    if (result != FR_OK)
+     {
+-        LOG_FATAL("Failed to open or create save file\n");
++        LOG_FATAL("Failed to open, create or expand save file. Result: %d\n", result);
++        AbandonCardSaveFile(file.get(), savePath, &state);
+         return false;
+     }
+-    u32 initialSize = f_size(file.get());
+-    if (initialSize < saveSize)
+-    {
+-        if (f_lseek(file.get(), saveSize) != FR_OK ||
+-            f_lseek(file.get(), initialSize) != FR_OK)
+-        {
+-            LOG_FATAL("Failed to expand save file\n");
+-            return false;
+-        }
+-
+-        const u32 ffBufferSize = 32 * 1024;
+-        auto ffBuffer = std::make_unique<u8[]>(ffBufferSize);
+-        memset(ffBuffer.get(), SAVE_FILL_VALUE, ffBufferSize);
+-
+-        u32 offset = initialSize;
+-        // Align to 512 bytes
+-        if ((offset & 511) != 0)
+-        {
+-            u32 remainingTo512 = 512 - (offset & 511);
+-            UINT bytesWritten = 0;
+-            if (f_write(file.get(), ffBuffer.get(), remainingTo512, &bytesWritten) != FR_OK ||
+-                bytesWritten != remainingTo512)
+-            {
+-                LOG_FATAL("Failed to expand save file\n");
+-                return false;
+-            }
+-            offset += remainingTo512;
+-        }
+-
+-        // Write in up to 32kb blocks
+-        while (offset < saveSize)
+-        {
+-            u32 bytesToWrite = std::min<u32>(saveSize - offset, ffBufferSize);
+-            UINT bytesWritten = 0;
+-            if (f_write(file.get(), ffBuffer.get(), bytesToWrite, &bytesWritten) != FR_OK ||
+-                bytesWritten != bytesToWrite)
+-            {
+-                LOG_FATAL("Failed to expand save file\n");
+-                return false;
+-            }
+-            offset += bytesToWrite;
+-        }
+ 
++    if (state.initialSize < saveSize)
++    {
+         // Additional save initialization
+         if (header->gameCode == GAMECODE("AXBJ"))
+         {
+@@ -111,6 +74,7 @@ bool CardSaveArranger::SetupCardSave(const nds_header_ntr_t* header, const TCHAR
+                 bytesWritten != sizeof(sBandBrothersSaveId))
+             {
+                 LOG_FATAL("Failed to write Band Brothers save id\n");
++                AbandonCardSaveFile(file.get(), savePath, &state);
+                 return false;
+             }
+         }
+@@ -124,18 +88,19 @@ bool CardSaveArranger::SetupCardSave(const nds_header_ntr_t* header, const TCHAR
+                 bytesWritten != sizeof(sJamWithTheBandSaveId))
+             {
+                 LOG_FATAL("Failed to write Jam with the Band save id\n");
++                AbandonCardSaveFile(file.get(), savePath, &state);
+                 return false;
+             }
+         }
+     }
+ 
+-    DWORD* clusterTab = (DWORD*)SHARED_SAVE_FILE_INFO->clusterMap;
+-    clusterTab[0] = sizeof(SHARED_SAVE_FILE_INFO->clusterMap) / sizeof(u32);
+-    file->cltbl = clusterTab;
+-    FRESULT seekResult = f_lseek(file.get(), CREATE_LINKMAP);
+-    if (seekResult != FR_OK)
++    result = MakeCardSaveClusterTable(file.get(), (DWORD*)SHARED_SAVE_FILE_INFO->clusterMap,
++        sizeof(SHARED_SAVE_FILE_INFO->clusterMap) / sizeof(u32));
++    if (result != FR_OK)
+     {
+-        LOG_FATAL("Failed to make save cluster table. Result: %d\n", seekResult);
++        // FR_NOT_ENOUGH_CORE: the save is in more pieces than the cluster table holds
++        LOG_FATAL("Failed to make save cluster table. Result: %d\n", result);
++        AbandonCardSaveFile(file.get(), savePath, &state);
+         return false;
+     }
+     SHARED_SAVE_FILE_INFO->clusterShift = __builtin_ctz(file->obj.fs->csize);
+diff --git a/arm7/source/loader/CardSaveFile.cpp b/arm7/source/loader/CardSaveFile.cpp
+new file mode 100644
+index 0000000..568de7c
+--- /dev/null
++++ b/arm7/source/loader/CardSaveFile.cpp
+@@ -0,0 +1,102 @@
++#include <string.h>
++#include <memory>
++#include "CardSaveFile.h"
++
++#define FILL_BUFFER_SIZE (32 * 1024)
++
++static FRESULT fillTo(FIL* file, FSIZE_t offset, FSIZE_t end, BYTE fillValue)
++{
++    auto fillBuffer = std::make_unique<BYTE[]>(FILL_BUFFER_SIZE);
++    BYTE* fillBytes = fillBuffer.get();
++    memset(fillBytes, fillValue, FILL_BUFFER_SIZE);
++
++    FRESULT result = f_lseek(file, offset);
++    if (result != FR_OK)
++        return result;
++
++    // Align to 512 bytes, then write in up to 32 KB blocks
++    if ((offset & 511) != 0)
++    {
++        UINT toWrite = 512 - (offset & 511);
++        if (toWrite > end - offset)
++            toWrite = end - offset;
++        UINT written = 0;
++        result = f_write(file, fillBytes, toWrite, &written);
++        if (result != FR_OK)
++            return result;
++        if (written != toWrite)
++            return FR_DENIED;
++        offset += toWrite;
++    }
++    while (offset < end)
++    {
++        UINT toWrite = (end - offset) < FILL_BUFFER_SIZE ? (UINT)(end - offset) : FILL_BUFFER_SIZE;
++        UINT written = 0;
++        result = f_write(file, fillBytes, toWrite, &written);
++        if (result != FR_OK)
++            return result;
++        if (written != toWrite)
++            return FR_DENIED; // card full
++        offset += toWrite;
++    }
++    return FR_OK;
++}
++
++FRESULT OpenAndExpandCardSaveFile(FIL* file, const TCHAR* path, FSIZE_t saveSize, BYTE fillValue,
++    card_save_file_state_t* state)
++{
++    state->created = f_stat(path, nullptr) == FR_NO_FILE;
++    state->initialSize = 0;
++
++    FRESULT result = f_open(file, path, FA_OPEN_ALWAYS | FA_READ | FA_WRITE);
++    if (result != FR_OK)
++        return result;
++
++    state->initialSize = f_size(file);
++    if (state->initialSize >= saveSize)
++        return FR_OK;
++
++    if (state->initialSize == 0)
++    {
++        // One contiguous block, so the cluster link map always fits. FR_DENIED: no free block that big.
++        result = f_expand(file, saveSize, 1);
++        if (result != FR_OK && result != FR_DENIED)
++            return result;
++    }
++    if (f_size(file) < saveSize)
++    {
++        // Existing data to keep, or no contiguous block: grow the cluster chain wherever there is room
++        result = f_lseek(file, saveSize);
++        if (result != FR_OK)
++            return result;
++        if (f_tell(file) != saveSize)
++            return FR_DENIED; // card full
++    }
++
++    return fillTo(file, state->initialSize, saveSize, fillValue);
++}
++
++FRESULT MakeCardSaveClusterTable(FIL* file, DWORD* clusterTab, UINT clusterTabWords)
++{
++    clusterTab[0] = clusterTabWords;
++    file->cltbl = clusterTab;
++    FRESULT result = f_lseek(file, CREATE_LINKMAP);
++    if (result != FR_OK)
++        file->cltbl = nullptr;
++    return result;
++}
++
++void AbandonCardSaveFile(FIL* file, const TCHAR* path, const card_save_file_state_t* state)
++{
++    if (file->obj.fs == nullptr)
++        return; // never opened
++    file->cltbl = nullptr;
++    if (f_size(file) > state->initialSize &&
++        f_lseek(file, state->initialSize) == FR_OK)
++    {
++        f_truncate(file); // frees the clusters past initialSize and marks the entry for writing
++    }
++    f_close(file);
++    if (state->created)
++        f_unlink(path);
++}
+diff --git a/arm7/source/loader/CardSaveFile.h b/arm7/source/loader/CardSaveFile.h
+new file mode 100644
+index 0000000..60ebd03
+--- /dev/null
++++ b/arm7/source/loader/CardSaveFile.h
+@@ -0,0 +1,29 @@
++#pragma once
++#include "fat/ff.h"
++
++// Kizuna: the file side of setting up a retail card save, kept free of loader headers so the host test
++// (loader/tests/cardsave) runs this same code on a FAT32 image.
++//
++// The save is read and written through a cluster link map that must fit the shared save_file_info_t (29 words, so at
++// most 14 fragments). A new save is therefore allocated as one contiguous block when the card has one. If anything
++// fails after the file was touched, AbandonCardSaveFile gives its clusters back to the FAT (and deletes a file this
++// code created), so a failed start leaves no 0-byte save and no orphaned clusters behind.
++
++struct card_save_file_state_t
++{
++    bool created;       // the file did not exist before OpenAndExpandCardSaveFile
++    FSIZE_t initialSize; // size of the file before it was expanded
++};
++
++/// Opens or creates the save file at \p path and makes it \p saveSize bytes, every new byte \p fillValue.
++/// On return \p state says what to undo; on FR_OK the file is open with its pointer at the end of the fill.
++FRESULT OpenAndExpandCardSaveFile(FIL* file, const TCHAR* path, FSIZE_t saveSize, BYTE fillValue,
++    card_save_file_state_t* state);
++
++/// Builds the save's cluster link map in \p clusterTab (\p clusterTabWords words). FR_NOT_ENOUGH_CORE when the file
++/// has too many fragments for it.
++FRESULT MakeCardSaveClusterTable(FIL* file, DWORD* clusterTab, UINT clusterTabWords);
++
++/// After a failure: takes back the clusters added by OpenAndExpandCardSaveFile (the file returns to its initial
++/// size, or is deleted if it was created), then closes the file.
++void AbandonCardSaveFile(FIL* file, const TCHAR* path, const card_save_file_state_t* state);
+diff --git a/arm7/source/loader/NdsLoader.cpp b/arm7/source/loader/NdsLoader.cpp
+index 82ab566..290c434 100644
+--- a/arm7/source/loader/NdsLoader.cpp
++++ b/arm7/source/loader/NdsLoader.cpp
+@@ -173,6 +173,12 @@ void NdsLoader::Load(BootMode bootMode)
+         || _romHeader.arm7LoadAddress >= 0x03000000;
+ 
+     _runInDSiMode = _runInDSiMode && Environment::IsDsiMode() && _romHeader.SupportsDsiMode();
++#ifdef KZ_REDRAW
++    // A DSi-enhanced game with a redraw file starts in DS mode, so the sender gets the DSi's extra memory and NWRAM
++    // the same way as for a DS game. The game loses its DSi-mode extras. Without the file nothing changes.
++    if (_runInDSiMode && bootMode != BootMode::Multiboot && HasKzRedrawFile())
++        _runInDSiMode = false;
++#endif
+     bool isCloneBootRom = false;
+     if (isHomebrew)
+     {
+@@ -305,6 +311,14 @@ void NdsLoader::Load(BootMode bootMode)
+ 
+         LOG_DEBUG("Arm9 patches done\n");
+ 
++#ifdef KZ_REDRAW
++        // before the arm7 patches: the save code takes the card lock when the sender is installed
++        if (Environment::IsDsiMode() && !_runInDSiMode && bootMode == BootMode::Normal)
++        {
++            LoadKzRedraw();
++        }
++#endif
++
+         ApplyArm7Patches();
+ 
+         LOG_DEBUG("Arm7 patches done\n");
+@@ -372,6 +386,47 @@ void NdsLoader::Load(BootMode bootMode)
+     StartRom(bootMode);
+ }
+ 
++#ifdef KZ_REDRAW
++#include "kzRedrawFile.h"
++/* Kizuna redraw sender (kzRedrawFile.h): reads /_pico/redraw/GAME.kzr into the DSi's extra main memory, which is still
++ * reachable here, and has the ARM9 check and install it. Without the file the game starts as with the stock loader. */
++void NdsLoader::KzRedrawPath(char* path) const
++{
++    memcpy(path, "/_pico/redraw/XXXX.kzr", 23);
++    memcpy(path + 14, &_romHeader.gameCode, 4);
++}
++
++bool NdsLoader::HasKzRedrawFile() const
++{
++    char path[23];
++    KzRedrawPath(path);
++    FILINFO info;
++    return ((REG_SCFG_EXT >> 14) & 3) >= 2 && f_stat(path, &info) == FR_OK && !(info.fattrib & AM_DIR);
++}
++
++void NdsLoader::LoadKzRedraw()
++{
++    u32 ramLimit = (REG_SCFG_EXT >> 14) & 3;
++    if (ramLimit < 2)               // only 4 MB reachable: the buffer would be a mirror of the game
++        return;
++    char path[23];
++    KzRedrawPath(path);
++    FIL file;
++    if (f_open(&file, path, FA_OPEN_EXISTING | FA_READ) != FR_OK)
++        return;
++    UINT bytesRead = 0;
++    u32 size = f_size(&file);
++    bool ok = size <= KZR_FILE_MAX && f_read(&file, (void*)KZR_FILE_ADDRESS, size, &bytesRead) == FR_OK && bytesRead == size;
++    f_close(&file);
++    if (!ok)
++        return;
++    sendToArm9(IPC_COMMAND_ARM9_KZ_REDRAW);
++    sendToArm9(size);
++    sendToArm9(_apListRead);
++    receiveFromArm9();
++}
++#endif
++
+ bool NdsLoader::IsCloneBootRom(u32 romOffset)
+ {
+     bool isCloneBootRom = false;
+@@ -769,6 +824,9 @@ bool NdsLoader::TryLoadRomHeader(u32 romOffset)
+ void NdsLoader::HandleAntiPiracy()
+ {
+     auto apList = ApListFactory().CreateFromFile(AP_LIST_PATH);
++#ifdef KZ_REDRAW
++    _apListRead = apList != nullptr;
++#endif
+     if (apList)
+     {
+         auto entry = apList->FindEntry(_romHeader.gameCode, _romHeader.softwareVersion);
+@@ -813,6 +871,12 @@ void NdsLoader::RemapWram()
+         REG_MBK6 = 0;
+         REG_MBK7 = 0;
+         REG_MBK8 = 0;
++#ifdef KZ_REDRAW
++        // Game sound (kzSound.h): the ARM7's NWRAM-C window, where it finds the sound logger and its half of the log
++        // once the ARM9 hands them over. Only now can it be set: in DS mode the ARM7 loses the slot registers.
++        if (Environment::IsDsiMode())
++            REG_MBK8 = (0x28u << 19) | (3u << 12) | (0x20u << 3);
++#endif
+         sendToArm9(IPC_COMMAND_ARM9_WRAM_CONFIG);
+         sendToArm9(3);
+         sendToArm9(0);
+diff --git a/arm7/source/loader/NdsLoader.h b/arm7/source/loader/NdsLoader.h
+index d5501cc..e9e6de6 100644
+--- a/arm7/source/loader/NdsLoader.h
++++ b/arm7/source/loader/NdsLoader.h
+@@ -66,6 +66,12 @@ private:
+     bool _runInDSiMode = true;
+     DsiWareSaveResult _dsiwareSaveResult;
+ 
++#ifdef KZ_REDRAW
++    bool _apListRead = false;   // /_pico/aplist.bin was there (HandleAntiPiracy)
++    void LoadKzRedraw();
++    void KzRedrawPath(char* path) const;
++    bool HasKzRedrawFile() const;
++#endif
+     bool IsCloneBootRom(u32 romOffset);
+     bool IsValidDSiRom();
+     void ApplyArm7Patches();
+diff --git a/arm9/source/Arm7Patcher.cpp b/arm9/source/Arm7Patcher.cpp
+index 07c4320..afe8c89 100644
+--- a/arm9/source/Arm7Patcher.cpp
++++ b/arm9/source/Arm7Patcher.cpp
+@@ -17,6 +17,10 @@
+ #include "patches/arm7/PokemonDownloaderArm7Patch.h"
+ #include "patches/arm7/cheats/CheatEnginePatch.h"
+ #include "Arm7Patcher.h"
++#ifdef KZ_REDRAW
++#include "kzRedraw.h"
++#include "kzSound.h"
++#endif
+ 
+ static u32 correctAddress(u32 address, const nds_header_ntr_t* romHeader)
+ {
+@@ -106,6 +110,12 @@ void* Arm7Patcher::ApplyPatches(const LoaderPlatform* loaderPlatform, u32 cheats
+             mainMemoryArenaLo += cheatsLength;
+         }
+ 
++
++#ifdef KZ_REDRAW
++        if (gKzRedraw.installed && gKzRedraw.sound)
++            kzSoundPatchArm7(romHeader);    // game sound: the ARM7's sound-chip stores also go to the sender
++#endif
++
+         if (romHeader->unitCode == 0) // seems only present on NITRO, not on HYBRID or LIMITED
+         {
+             patchCollection.AddPatch(new DisableArm7WramClearPatch());
+diff --git a/arm9/source/Arm9Patcher.cpp b/arm9/source/Arm9Patcher.cpp
+index aa4e341..44f63b0 100644
+--- a/arm9/source/Arm9Patcher.cpp
++++ b/arm9/source/Arm9Patcher.cpp
+@@ -34,6 +34,9 @@
+ #include "patches/platform/LoaderPlatform.h"
+ #include "errorDisplay/ErrorDisplay.h"
+ #include "Arm9Patcher.h"
++#ifdef KZ_REDRAW
++#include "kzRedraw.h"
++#endif
+ 
+ #define PARENT_SECTION_START    0x02001000
+ #define PARENT_SECTION_END      0x02003000
+@@ -150,6 +153,12 @@ Arm9Patcher::PatchResult Arm9Patcher::ApplyPatches(const LoaderPlatform* loaderP
+             LOG_ERROR("Module params not found!\n");
+         }
+     }
++#ifdef KZ_REDRAW
++    gKzRedraw.arm9End = romHeader->arm9LoadAddress + arm9Size;     // unpacked: what the loader may patch in place
++    // the game version a card file is for: before any patch of the loader's own
++    gKzRedraw.arm9Size = arm9Size;
++    gKzRedraw.arm9Hash = gIsDsiMode ? kzRedrawHash((const u32*)romHeader->arm9LoadAddress, arm9Size) : 0;
++#endif
+     LOG_DEBUG("Arm9 region: 0x%x - 0x%x\n", romHeader->arm9LoadAddress, romHeader->arm9LoadAddress + arm9Size);
+     PatchContext patchContext
+     {
+diff --git a/arm9/source/kzRedraw.cpp b/arm9/source/kzRedraw.cpp
+new file mode 100644
+index 0000000..d931259
+--- /dev/null
++++ b/arm9/source/kzRedraw.cpp
+@@ -0,0 +1,245 @@
++#ifdef KZ_REDRAW
++#include "common.h"
++#include "sharedMemory.h"
++#include "ndsHeader.h"
++#include "ModuleParamsLocator.h"
++#include "moduleParams.h"
++#include "SdkVersion.h"
++#include "kzRedrawFile.h"
++#include "cache.h"
++#include "kzRedraw.h"
++#include "kzSound.h"
++
++kz_redraw_t gKzRedraw;
++
++#define REG32(a)    (*(volatile u32*)(a))
++#define REG16(a)    (*(volatile u16*)(a))
++#define REG8(a)     (*(volatile u8*)(a))
++#define FILE_HEADER ((kzr_header_t*)KZR_FILE_ADDRESS)
++
++// ---- the DSpico ----
++/// @brief One card command. A write sends \p words of \p data, then zeros.
++static void cardCommand(u32 cmdHi, u32 cmdLo, u32 settings, u32* data, u32 words, bool write)
++{
++    while (REG32(0x040001A4) & 0x80000000u) { }
++    REG8(0x040001A1) = 0x80;                                    // enable, ROM mode, no card interrupt
++    REG32(0x040001A8) = __builtin_bswap32(cmdHi);
++    REG32(0x040001AC) = __builtin_bswap32(cmdLo);
++    REG32(0x040001A4) = 0x80000000u | settings;
++    u32 i = 0;
++    do
++    {
++        if (REG32(0x040001A4) & 0x00800000u)
++        {
++            if (write)
++                REG32(0x04100010) = i < words ? data[i++] : 0;
++            else
++            {
++                u32 v = REG32(0x04100010);
++                if (i < words) data[i++] = v;
++            }
++        }
++    } while (REG32(0x040001A4) & 0x80000000u);
++}
++
++/* No wait for a viewer. The page can only connect once the DSpico's USB is up, which is from the
++ * first Kizuna command on, so a wait here (it was up to 6 s, viewerReady) was the only window to connect and blocked the
++ * game. Now: if the firmware knows command EF (B7 page word 5 bit 0; an older one switches its card bus off at an EF),
++ * one hello switches it to pass-through right away, so the sender's first packet is not lost to the mode switch. With
++ * \p status, one packet with that record follows (kzRedrawFile.h, KZR_STATUS_MODE); the firmware drops it if no viewer is
++ * there. The sender itself sends only while a viewer is connected and sends its full state again whenever the firmware's
++ * host generation (ED bits 3-2, firmware s14) changes. Returns whether the firmware knows EF. */
++static bool announce(const u32* status = nullptr)
++{
++    static u32 page[128];
++    u16 oldSlot = REG16(0x04000204), oldCard = REG16(0x040001A0);
++    REG16(0x04000204) = oldSlot & ~0x0800;                      // slot to the ARM9; the ARM7 waits for our answer
++    cardCommand(0xB7000000, 0, 0x21444000 | 0x200, page, 128, false);
++    bool knows = page[0] == 0x41435A4B && (page[1] & 0xFFFF) == 0x3150 && (page[5] & 1);
++    if (knows)
++    {
++        cardCommand(0xEF0000FF, 0, 0x61486000, nullptr, 0, true);
++        if (status)
++        {
++            // packet 0, as the sender's first: "KZR1", number 0 | words << 16, the record; one 512-byte piece
++            const u32 packet[] = { 0x31525A4B, 4u << 16, status[0], status[1], status[2], status[3] };
++            cardCommand(0xEF000000, sizeof(packet) << 16, 0x61486000, (u32*)packet, sizeof(packet) / 4, true);
++        }
++    }
++    REG16(0x040001A0) = oldCard;
++    REG16(0x04000204) = oldSlot;
++    LOG_DEBUG("KZR: firmware knows EF %d (page caps %x)\n", knows, page[5]);
++    return knows;
++}
++
++/// @brief The game starts without capture: tells the page why, if it is open now (no wait).
++static void tellViewer(u32 reason, u32 gameCode, u32 fileHash)
++{
++    const u32 status[] = { 0x44000000u | KZR_STATUS_MODE << 16 | reason, gameCode, gKzRedraw.arm9Hash, fileHash };
++    LOG_DEBUG("KZR: not installed (reason %d): game %x, file for %x\n", reason, gKzRedraw.arm9Hash, fileHash);
++    announce(status);
++}
++
++// kzRedrawHash: kzRedrawHash.s
++
++// ---- holes and patches ----
++/// @brief Where the word that will be at \p address is now, or 0 when it is not part of the ARM9 program.
++static u32 locate(u32 address, const nds_header_ntr_t* romHeader, const module_params_ntr_t* params)
++{
++    // blocks that the game's start-up code copies into place (ITCM, DTCM); a TWL SDK game (Pokemon Black) has 16-byte
++    // entries, with the static initialiser before the bss size, as Arm9Patcher reads them
++    u32 from = params->autoloadStart;
++    u32 stride = SdkVersion(params->sdkVersion).IsTwlSdk() ? sizeof(autoload_list_entry_sdk5_t) : sizeof(autoload_list_entry_t);
++    for (u32 at = params->autoloadListStart; at + stride <= params->autoloadListEnd; at += stride)
++    {
++        auto e = (const autoload_list_entry_t*)at;              // address and size come first in both forms
++        if (address >= e->targetAddress && address < e->targetAddress + e->size)
++            return address - e->targetAddress + from;
++        from += e->size;
++    }
++    return address >= romHeader->arm9LoadAddress && address < params->autoloadStart ? address : 0;
++}
++
++/// @brief Where NWRAM address \p dst (\p bytes long) is in the file, or 0.
++static u32 inFile(u32 dst, u32 bytes)
++{
++    auto sections = (const kzr_section_t*)(KZR_FILE_ADDRESS + FILE_HEADER->sectionOffset);
++    for (u32 i = 0; i < FILE_HEADER->sectionCount; i++)
++    {
++        if (dst >= sections[i].address && dst + bytes <= sections[i].address + sections[i].size)
++            return KZR_FILE_ADDRESS + sections[i].offset + dst - sections[i].address;
++    }
++    return 0;
++}
++
++/// @brief Checks that every hole and patch has its place, then (\p write) fills the holes in the file from the game
++/// and patches the game. The ARM9 hash has been checked, so the game holds the words the file was made for.
++static bool holesAndPatches(const nds_header_ntr_t* romHeader, const module_params_ntr_t* params, bool write)
++{
++    auto holes = (const kzr_hole_t*)(KZR_FILE_ADDRESS + FILE_HEADER->holeOffset);
++    for (u32 i = 0; i < FILE_HEADER->holeCount; i++)
++    {
++        u32 unit = holes[i].dst & 1 ? 4 : 2;
++        u32 to = inFile(holes[i].dst & ~1u, unit * holes[i].count);
++        u32 from = locate(holes[i].src, romHeader, params);
++        if (!to || !from || !locate(holes[i].src + unit * holes[i].count - 1, romHeader, params))
++        {
++            LOG_DEBUG("KZR: hole %x <- %x has no place\n", holes[i].dst, holes[i].src);
++            return false;
++        }
++        for (u32 k = 0; write && k < holes[i].count; k++)
++        {
++            if (unit == 4)
++                ((u32*)to)[k] = (((u32*)from)[k] & holes[i].mask) | (((u32*)to)[k] & ~holes[i].mask);
++            else
++                ((u16*)to)[k] = ((u16*)from)[k];
++        }
++    }
++    auto patches = (const kzr_patch_t*)(KZR_FILE_ADDRESS + FILE_HEADER->patchOffset);
++    for (u32 i = 0; i < FILE_HEADER->patchCount; i++)
++    {
++        u32 at = locate(patches[i].address & ~1u, romHeader, params);
++        if (!at)
++        {
++            LOG_DEBUG("KZR: patch %x has no place\n", patches[i].address);
++            return false;
++        }
++        if (!write)
++            continue;
++        if (patches[i].address & 1)
++            *(u32*)at = patches[i].newValue;
++        else
++            *(u16*)at = patches[i].newValue;
++    }
++    return true;
++}
++
++void kzRedrawInstall(u32 fileSize, bool apListRead)
++{
++    gKzRedraw.installed = 0;
++    gKzRedraw.boost = 0;
++    auto romHeader = (const nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.romHeader;
++    auto header = FILE_HEADER;
++    u32 sum = 0;
++    for (u32 i = 0; i < fileSize / 4; i++)
++        sum += ((u32*)KZR_FILE_ADDRESS)[i];
++    if (fileSize < sizeof(kzr_header_t) || header->magic != KZR_MAGIC || header->version != KZR_VERSION
++        || header->gameCode != romHeader->gameCode || sum != 2 * header->checksum || header->entry != romHeader->arm9EntryAddress)
++    {
++        LOG_DEBUG("KZR: file not for this game, or damaged\n");
++        tellViewer(KZR_STATUS_BAD_FILE, romHeader->gameCode, 0);
++        return;
++    }
++    if (header->arm9Hash != gKzRedraw.arm9Hash || header->arm9Size != gKzRedraw.arm9Size)
++    {
++        LOG_DEBUG("KZR: another version of the game (%d bytes)\n", gKzRedraw.arm9Size);
++        tellViewer(KZR_STATUS_VERSION, romHeader->gameCode, header->arm9Hash);
++        return;
++    }
++    if (!(REG16(0x04000130) & 4))                               // SELECT held: double speed only, for comparison
++    {
++        gKzRedraw.boost = header->flags & KZR_FLAG_BOOST;
++        LOG_DEBUG("KZR: speed only\n");
++        return;
++    }
++    // Games with DSProtect (HeartGold/SoulSilver, Platinum, ...) check their own code and crash on the first change
++    // (undefined instruction, white screen) unless Pico Loader has patched the protection out, which it can only do
++    // from /_pico/aplist.bin. Without that list there is no telling whether this game has the protection: no sender.
++    if (!apListRead)
++    {
++        LOG_DEBUG("KZR: no /_pico/aplist.bin\n");
++        tellViewer(KZR_STATUS_NO_AP_LIST, romHeader->gameCode, header->arm9Hash);
++        return;
++    }
++    auto params = ModuleParamsLocator().FindModuleParams(romHeader);
++    if (!params || params->autoloadStart > gKzRedraw.arm9End
++        || *(u32*)header->entry != 0xE3A0C301 || *(u32*)(header->entry + 4) != 0xE58CC208)
++    {
++        LOG_DEBUG("KZR: start-up code not as expected\n");
++        tellViewer(KZR_STATUS_STARTUP, romHeader->gameCode, header->arm9Hash);
++        return;
++    }
++    if (!holesAndPatches(romHeader, params, false))
++    {
++        tellViewer(KZR_STATUS_BAD_FILE, romHeader->gameCode, header->arm9Hash);
++        return;
++    }
++    if (!announce())                                            // a firmware without EF: no sender
++        return;
++    holesAndPatches(romHeader, params, true);
++    dc_flushAll();
++    dc_drainWriteBuffer();
++    ic_invalidateAll();
++    gKzRedraw.boost = header->flags & KZR_FLAG_BOOST;
++    // Game sound needs the slot registers open while the game runs (bootArm9). A game with a capture file always runs
++    // in DS mode (NdsLoader), DSi-enhanced ones too: they tell DSi mode by SCFG_A9ROM & 3 == 1, and in DS mode it
++    // reads 3 (NITRO BIOS) whether or not the registers stay open.
++    gKzRedraw.sound = header->flags & KZR_FLAG_SOUND;
++    gKzRedraw.installed = 1;
++    LOG_DEBUG("KZR: installed: %d holes filled, %d patches\n", header->holeCount, header->patchCount);
++}
++
++void kzRedrawCopyToNwram()
++{
++    // all 768 KB to the ARM9 (slot byte: bit 7 on, bits 2-4 place, bits 0-1 owner, 0 = ARM9), in one piece at 0x03000000
++    REG32(0x04004040) = 0x8C888480;
++    REG32(0x04004044) = 0x8C888480; REG32(0x04004048) = 0x9C989490;
++    REG32(0x0400404C) = 0x8C888480; REG32(0x04004050) = 0x9C989490;
++    REG32(0x04004054) = (0x04u << 20) | (3u << 12);
++    REG32(0x04004058) = (0x10u << 19) | (3u << 12) | (0x08u << 3);
++    REG32(0x0400405C) = (0x18u << 19) | (3u << 12) | (0x10u << 3);
++
++    for (u32 a = 0x03000000; a < 0x030C0000; a += 4)
++        REG32(a) = 0;
++    auto sections = (const kzr_section_t*)(KZR_FILE_ADDRESS + FILE_HEADER->sectionOffset);
++    for (u32 i = 0; i < FILE_HEADER->sectionCount; i++)
++    {
++        for (u32 k = 0; k < sections[i].size; k += 4)
++            REG32(sections[i].address + k) = REG32(KZR_FILE_ADDRESS + sections[i].offset + k);
++    }
++    kzSoundCopyToNwram();
++    dc_flushAll();
++    dc_drainWriteBuffer();
++    ic_invalidateAll();
++}
++#endif
+diff --git a/arm9/source/kzRedraw.h b/arm9/source/kzRedraw.h
+new file mode 100644
+index 0000000..e38f504
+--- /dev/null
++++ b/arm9/source/kzRedraw.h
+@@ -0,0 +1,24 @@
++#pragma once
++/* Kizuna redraw sender for the DSi (KZ_REDRAW builds only), see common/kzRedrawFile.h. */
++#include "common.h"
++
++struct kz_redraw_t
++{
++    u32 arm9End;            // end of the game's unpacked ARM9 binary (Arm9Patcher)
++    u32 installed;          // the game is patched and the sender goes into NWRAM
++    u32 boost;              // keep the ARM9 at 133 MHz
++    u32 sound;              // the sender takes the game's sound (KZR_FLAG_SOUND)
++    u32 arm9Size;           // size of the unpacked ARM9 binary, and
++    u32 arm9Hash;           // its hash (kzRedrawFile.h), taken before the loader patches it: the game version
++};
++extern kz_redraw_t gKzRedraw;
++
++/// @brief Checks the file at KZR_FILE_ADDRESS, the DSpico's firmware and the viewer, and patches the game in memory.
++/// Changes nothing unless everything fits. The ARM7 must be waiting: this uses the card slot.
++void kzRedrawInstall(u32 fileSize, bool apListRead);
++/// @brief The hash of kzRedrawFile.h (KZR_HASH_START) over \p bytes at \p words.
++extern "C" u32 kzRedrawHash(const u32* words, u32 bytes);
++/// @brief Maps the DSi's extra memory to the ARM9 and copies the sender there. Before the DSi registers are locked.
++void kzRedrawCopyToNwram();
++/// @brief Enters the game after the first two instructions of its start-up code, which the relay has replaced.
++extern "C" void kzJumpToArm9EntryPoint(void* address);
+diff --git a/arm9/source/kzRedrawHash.s b/arm9/source/kzRedrawHash.s
+new file mode 100644
+index 0000000..01e86f8
+--- /dev/null
++++ b/arm9/source/kzRedrawHash.s
+@@ -0,0 +1,44 @@
++.section ".itcm", "ax"
++.arm
++
++// u32 kzRedrawHash(const u32* words, u32 bytes): the hash of common/kzRedrawFile.h (maker/ndsrom.py kzhash), FNV-1a
++// over the words, then the length. Eight words a turn with one block load: Arm9Patcher hashes the whole unpacked program
++// (about 1 MB) at every start, and single loads from main memory delayed the game by 7 frames in the emulator.
++.global kzRedrawHash
++.type kzRedrawHash, %function
++kzRedrawHash:
++    push {r4-r11, lr}
++    ldr r12, =0x811C9DC5
++    ldr lr, =0x01000193
++    bic r2, r1, #3
++    add r2, r0, r2              // end of the words
++1:  add r3, r0, #32
++    cmp r3, r2
++    bhi 2f
++    ldmia r0!, {r3-r10}
++    eor r12, r12, r3
++    mul r12, lr, r12
++    eor r12, r12, r4
++    mul r12, lr, r12
++    eor r12, r12, r5
++    mul r12, lr, r12
++    eor r12, r12, r6
++    mul r12, lr, r12
++    eor r12, r12, r7
++    mul r12, lr, r12
++    eor r12, r12, r8
++    mul r12, lr, r12
++    eor r12, r12, r9
++    mul r12, lr, r12
++    eor r12, r12, r10
++    mul r12, lr, r12
++    b 1b
++2:  cmp r0, r2
++    ldrlo r3, [r0], #4
++    eorlo r12, r12, r3
++    mullo r12, lr, r12
++    blo 2b
++    eor r12, r12, r1
++    mul r0, lr, r12
++    pop {r4-r11, pc}
++.pool
+diff --git a/arm9/source/kzRedrawJump.s b/arm9/source/kzRedrawJump.s
+new file mode 100644
+index 0000000..b3c3f6b
+--- /dev/null
++++ b/arm9/source/kzRedrawJump.s
+@@ -0,0 +1,25 @@
++.section ".itcm", "ax"
++.arm
++
++// r0: the game's entry point + 8. The two instructions skipped are the SDK's "mov r12, #0x04000000; str r12, [r12, #0x208]"
++// (interrupts off). kzRedrawInstall has checked that they are.
++.global kzJumpToArm9EntryPoint
++.type kzJumpToArm9EntryPoint, %function
++kzJumpToArm9EntryPoint:
++    push {r0}
++    mov r12, #0x04000000
++    str r12, [r12, #0x208]
++    mov r0, #0
++    mov r1, #0
++    mov r2, #0
++    mov r3, #0
++    mov r4, #0
++    mov r5, #0
++    mov r6, #0
++    mov r7, #0
++    mov r8, #0
++    mov r9, #0
++    mov r10, #0
++    mov r11, #0
++    mov lr, #0
++    pop {pc}
+diff --git a/arm9/source/kzSound.cpp b/arm9/source/kzSound.cpp
+new file mode 100644
+index 0000000..6baf695
+--- /dev/null
++++ b/arm9/source/kzSound.cpp
+@@ -0,0 +1,250 @@
++#ifdef KZ_REDRAW
++#include "common.h"
++#include "cache.h"
++#include "kzSound.h"
++
++#define REG32(a)    (*(volatile u32*)(a))
++#define REG8(a)     (*(volatile u8*)(a))
++
++/* Kizuna game sound, the loader's part (kzSound.h). Written from GBATEK (instruction encodings); no SDK code. */
++
++extern "C" const u32 kzSound7[], kzSound7End[];
++
++#define IMAGE_WORDS     0x800                   // 8 KB: the logger and about 200 trampolines (games have 66 to 70 stores)
++#define TRAMP_WORDS     12                      // the most one trampoline takes
++#define SOUND_LO        0x04000400u
++#define SOUND_HI        0x04000520u
++
++static u32 sKzSnd[IMAGE_WORDS];
++static u32 sKzSndWords;
++
++static inline u32 ror(u32 v, u32 r) { return r ? (v >> r) | (v << (32 - r)) : v; }
++static inline u32 dpImm(u32 ins) { return ror(ins & 0xFF, ((ins >> 8) & 15) * 2); }
++
++/// A pre-indexed STR/STRB/STRH with an immediate offset and no writeback: its base, offset and size code (0: byte,
++/// 1: halfword, 2: word). As store() in snd7find.py.
++static bool decodeStore(u32 ins, u32& base, int& offset, u32& size)
++{
++    if ((ins >> 28) == 15)
++        return false;
++    if ((ins & 0x0E500000) == 0x04000000 || (ins & 0x0E500000) == 0x04400000)
++    {
++        if (!((ins >> 24) & 1) || ((ins >> 21) & 1))
++            return false;
++        int off = ins & 0xFFF;
++        offset = ((ins >> 23) & 1) ? off : -off;
++        base = (ins >> 16) & 15;
++        size = ((ins >> 22) & 1) ? 0 : 2;
++        return true;
++    }
++    if ((ins & 0x0E5000F0) == 0x004000B0)
++    {
++        if (!((ins >> 24) & 1) || ((ins >> 21) & 1))
++            return false;
++        int off = ((ins >> 4) & 0xF0) | (ins & 15);
++        offset = ((ins >> 23) & 1) ? off : -off;
++        base = (ins >> 16) & 15;
++        size = 1;
++        return true;
++    }
++    return false;
++}
++
++enum BaseKind { KIND_NONE, KIND_LIT, KIND_IO, KIND_PART };
++
++/// What register \p reg holds just before word \p i: a literal, 0x04000000 + channel * 16 + add (IO), or channel * 16 +
++/// add with 0x04000000 still to come (PART). As base_kind() in snd7find.py. A wrong answer costs only a harmless patch:
++/// the logger checks each address as the store happens. r4-r11 keep their value across calls, so for them the look-back
++/// goes past bl as far as the function's start (its push), up to 200 words.
++static BaseKind baseKind(const u32* words, u32 count, u32 i, u32 reg, u32 depth, u32& value)
++{
++    bool far = reg >= 4 && reg <= 11;
++    int back = far ? 200 : 14;
++    for (int k = (int)i - 1; k >= 0 && k > (int)i - back; k--)
++    {
++        u32 ins = words[k];
++        u32 rd = (ins >> 12) & 15;
++        if ((ins & 0x0F7F0000) == 0x051F0000 && rd == reg)                 // LDR rd, [pc, #x]
++        {
++            int off = ins & 0xFFF;
++            if (!((ins >> 23) & 1))
++                off = -off;
++            int j = k + 2 + off / 4;
++            if (off % 4 != 0 || j < 0 || (u32)j >= count)
++                return KIND_NONE;
++            value = words[j];
++            return KIND_LIT;
++        }
++        if (((ins & 0x0FE00000) == 0x02800000 || (ins & 0x0FE00000) == 0x02400000) && rd == reg && dpImm(ins) < 0x100)
++        {                                                                   // ADD / SUB rd, rn, #small with rn a literal
++            u32 inner = 0;
++            if (depth < 3 && baseKind(words, count, k, (ins >> 16) & 15, depth + 1, inner) == KIND_LIT)
++            {
++                value = ((ins >> 22) & 1) ? inner - dpImm(ins) : inner + dpImm(ins);
++                return KIND_LIT;
++            }
++        }
++        if ((ins & 0x0FE00000) == 0x02800000 && rd == reg)                 // ADD rd, rn, #imm
++        {
++            u32 imm = dpImm(ins), rn = (ins >> 16) & 15;
++            if (imm != 0x400 && imm != 0x500 && imm != 0x04000000)
++                return KIND_NONE;
++            u32 inner = 0;
++            BaseKind kb = depth < 3 ? baseKind(words, count, k, rn, depth + 1, inner) : KIND_NONE;
++            u32 add = (kb == KIND_IO || kb == KIND_PART) ? inner : 0;      // else rn is channel * 16
++            bool io = imm == 0x04000000 || kb == KIND_IO;
++            value = add + (imm == 0x04000000 ? 0 : imm);
++            return io ? KIND_IO : KIND_PART;
++        }
++        if ((ins & 0x0FE00FF0) == 0x00800200 && rd == reg)                 // ADD rd, rn, rm, LSL #4
++        {
++            u32 inner = 0;
++            BaseKind kb = depth < 2 ? baseKind(words, count, k, (ins >> 16) & 15, depth + 1, inner) : KIND_NONE;
++            if (kb == KIND_LIT && inner >= SOUND_LO && inner < SOUND_HI)
++            {
++                value = inner - 0x04000000;
++                return KIND_IO;
++            }
++            return KIND_NONE;
++        }
++        if (rd == reg && ((ins & 0x0C000000) == 0x00000000 || (ins & 0x0C000000) == 0x04000000)
++            && !((ins & 0x0E000090) == 0x00000090)
++            && !(((ins >> 20) & 1) == 0 && (ins & 0x0C000000) == 0x04000000)
++            && (ins & 0x0D900000) != 0x01100000)
++            return KIND_NONE;                                               // rd written by something else
++        if ((ins & 0x0FFFFFF0) == 0x012FFF10 || ((ins & 0x0F000000) == 0x0B000000 && !far))
++            return KIND_NONE;                                               // bx / bl: stop
++        if (far && ((ins & 0x0FFF0000) == 0x092D0000 || (ins & 0x0FFF8000) == 0x08BD8000))
++            return KIND_NONE;                                               // push: the function's start; pop {.., pc}
++    }
++    return KIND_NONE;
++}
++
++/// Puts \p reg (as it was when the trampoline saved r0-r3, r12 and lr) into \p dst.
++static u32 fetchReg(u32 dst, u32 reg)
++{
++    int slot = reg <= 3 ? (int)reg : reg == 12 ? 4 : reg == 14 ? 5 : -1;
++    if (slot >= 0)
++        return 0xE59D0000 | (dst << 12) | (slot * 4);                       // ldr dst, [sp, #slot * 4]
++    return 0xE1A00000 | (dst << 12) | reg;                                  // mov dst, reg
++}
++
++static inline u32 branch(u32 cond, u32 link, u32 at, u32 to)
++{
++    return cond | (link ? 0x0B000000 : 0x0A000000) | (((to - at - 8) >> 2) & 0xFFFFFF);
++}
++
++/// Builds the trampoline for the store \p ins that runs at \p final and patches \p word, if it can.
++static bool hook(u32* word, u32 final, u32 ins, u32 base, int offset, u32 size)
++{
++    u32 value = (ins >> 12) & 15;
++    if (value == 13 || value == 15 || base == 13 || base == 15)
++        return false;
++    if (sKzSndWords + TRAMP_WORDS > IMAGE_WORDS)
++        return false;
++    u32* t = &sKzSnd[sKzSndWords];
++    u32 at = KZ_SND7_ARM7_ADDRESS + sKzSndWords * 4;
++    u32 n = 0;
++    t[n++] = ins;                                                           // the game's store, as it was
++    t[n++] = 0xE92D500F;                                                    // stmfd sp!, {r0-r3, r12, lr}
++    t[n++] = fetchReg(1, value);
++    t[n++] = fetchReg(0, base);
++    u32 mag = offset < 0 ? -offset : offset, op = offset < 0 ? 0xE2400000 : 0xE2800000;   // sub / add r0, r0, #imm
++    if (mag & 0xFF)
++        t[n++] = op | (0 << 16) | (0 << 12) | (mag & 0xFF);
++    if (mag & 0xF00)
++        t[n++] = op | (0xC << 8) | ((mag >> 8) & 0xF);                    // 0xF00 range: imm8 rotated right by 24
++    t[n++] = 0xE3A02000 | size;                                             // mov r2, #size
++    t[n] = branch(0xE0000000, 1, at + n * 4, KZ_SND7_ARM7_ADDRESS); n++;    // bl kzSnd7Log
++    t[n++] = 0xE8BD500F;                                                    // ldmfd sp!, {r0-r3, r12, lr}
++    t[n] = branch(0xE0000000, 0, at + n * 4, final + 4); n++;               // back to the game
++    sKzSndWords += n;
++    *word = branch(ins & 0xF0000000, 0, final, at);                         // b<cond> trampoline
++    return true;
++}
++
++/// Looks through one block of ARM7 code (\p words in main memory, run from \p runAt) and hooks every sound store.
++static u32 hookBlock(u32* words, u32 count, u32 runAt)
++{
++    u32 hooked = 0;
++    for (u32 i = 0; i < count; i++)
++    {
++        u32 ins = words[i], base, size;
++        int offset;
++        if (!decodeStore(ins, base, offset, size) || base == 15)
++            continue;
++        u32 v = 0;
++        BaseKind kb = baseKind(words, count, i, base, 0, v);
++        bool sound = (kb == KIND_LIT && v + offset >= SOUND_LO && v + offset < SOUND_HI)
++            || (kb == KIND_IO && v + offset >= 0x400 && v + offset < 0x520);
++        if (sound && hook(&words[i], runAt + i * 4, ins, base, offset, size))
++            hooked++;
++    }
++    return hooked;
++}
++
++u32 kzSoundPatchArm7(const nds_header_ntr_t* romHeader)
++{
++    const u32 count = kzSound7End - kzSound7;
++    for (u32 i = 0; i < count; i++)
++        sKzSnd[i] = kzSound7[i];
++    sKzSndWords = (count + 7) & ~7u;
++    u32 lo = romHeader->arm7LoadAddress, size = romHeader->arm7Size, hi = lo + size;
++    u32* w = (u32*)lo;
++    // The SDK's autoload table, as in arm7_blocks() of snd7find.py: (list start, list end, first source) in the first
++    // 2 KB, entries of 12 bytes (dst, size, bss) or, in the TWL SDK, 16. The code before the first source runs where it is.
++    u32 hooked = 0;
++    bool table = false;
++    for (u32 i = 0; i + 2 < 0x800 / 4 && i + 2 < size / 4 && !table; i++)
++    {
++        u32 ls = w[i], le = w[i + 1], src = w[i + 2];
++        if (!(lo <= ls && ls < le && le <= hi && lo <= src && src < hi))
++            continue;
++        for (u32 stride = 12; stride <= 16 && !table; stride += 4)
++        {
++            if ((le - ls) % stride || le - ls > stride * 8)
++                continue;
++            u32 s = src;
++            bool ok = true;
++            for (u32 e = ls; e < le; e += stride)
++            {
++                u32 bytes = ((u32*)e)[1];
++                if (bytes > size || s + bytes > hi) { ok = false; break; }
++                s += bytes;
++            }
++            if (!ok)
++                continue;
++            table = true;
++            hooked += hookBlock(w, (src - lo) / 4, lo);
++            s = src;
++            for (u32 e = ls; e < le; e += stride)
++            {
++                u32 dst = ((u32*)e)[0], bytes = ((u32*)e)[1];
++                hooked += hookBlock((u32*)s, bytes / 4, dst);
++                s += bytes;
++            }
++        }
++    }
++    if (!table)
++        hooked = hookBlock(w, size / 4, lo);
++    LOG_DEBUG("KZS: %d ARM7 sound stores hooked, %d bytes in slot C5\n", hooked, sKzSndWords * 4);
++    if (!hooked)
++        sKzSndWords = 0;
++    return hooked;
++}
++
++void kzSoundCopyToNwram()
++{
++    if (!sKzSndWords)
++        return;
++    for (u32 i = 0; i < sKzSndWords; i++)
++        REG32(KZ_SND7_ADDRESS + i * 4) = sKzSnd[i];
++    REG32(KZ_SNDLOG_ADDRESS + 0) = KZ_SND_LOG_MAGIC;                        // slot C6 starts as the ARM7's, empty
++    REG32(KZ_SND9_ADDRESS + 0) = 1;                                         // the sender: sound is on,
++    REG32(KZ_SND9_ADDRESS + 4) = 1;                                         // and it holds slot C7
++    dc_flushAll();
++    dc_drainWriteBuffer();
++    REG8(0x04004051) = 0x80 | (5 << 2) | 1;                                 // C5 to the ARM7, at place 5 of its window
++    REG8(0x04004052) = 0x80 | (6 << 2) | 1;                                 // C6 too
++}
++#endif
+diff --git a/arm9/source/kzSound.h b/arm9/source/kzSound.h
+new file mode 100644
+index 0000000..bc806a1
+--- /dev/null
++++ b/arm9/source/kzSound.h
+@@ -0,0 +1,24 @@
++#pragma once
++/* Kizuna game sound (KZ_REDRAW builds). The ARM7 stores that write the sound chip are found by code
++ * shape (maker/snd7find.py is the same search in Python), each is replaced by a branch to a trampoline that does the
++ * store and logs it (kzSound7.s), and the log goes to the ARM9 sender (maker/kzsnd.c) through NWRAM slots C6/C7.
++ * Addresses: maker/kzmap.h (KZ_SND9, KZ_SND7, KZ_SNDLOG, and the ARM7 window below). */
++#include "common.h"
++#include "ndsHeader.h"
++
++#define KZ_SND9_ADDRESS         0x030A6000      // the sender's sound state: word 0 = on, word 1 = log slot it holds (1 = C7)
++#define KZ_SND7_ADDRESS         0x030A8000      // slot C5 as the ARM9 sees it while the loader fills it
++#define KZ_SNDLOG_ADDRESS       0x030B0000      // slots C6 and C7 as the ARM9 sees them
++#define KZ_SND7_ARM7_ADDRESS    0x03128000      // slot C5 as the ARM7 sees it
++#define KZ_SND_LOG_MAGIC        0x37535A4B      // "KZS7": this log slot is the ARM7's (kzSound7.s)
++/* The ARM7's NWRAM-C window: 0x03100000-0x0313FFFF, 256 KB image, so slot n sits at 0x03100000 + n * 32 KB. Set by the
++ * loader's ARM7 while it still may (NdsLoader::RemapWram); the game never uses these mirrors of its shared WRAM. */
++#define KZ_SND_ARM7_MBK8        ((0x28u << 19) | (3u << 12) | (0x20u << 3))
++
++/// @brief Finds the game's ARM7 sound-chip stores and replaces each with a branch to a trampoline. The trampolines and
++/// the logger are built in a buffer that kzSoundCopyToNwram puts in slot C5. Call while the ARM7 program is in main
++/// memory, before it starts. @return The number of stores patched (0: no game sound).
++u32 kzSoundPatchArm7(const nds_header_ntr_t* romHeader);
++/// @brief Copies the logger and trampolines to slot C5, readies log slot C6, and hands both to the ARM7. Call from
++/// kzRedrawCopyToNwram, after it has mapped NWRAM to the ARM9 and cleared it.
++void kzSoundCopyToNwram();
+diff --git a/arm9/source/kzSound7.s b/arm9/source/kzSound7.s
+new file mode 100644
+index 0000000..bf83f4e
+--- /dev/null
++++ b/arm9/source/kzSound7.s
+@@ -0,0 +1,90 @@
++#ifdef KZ_REDRAW
++// Kizuna game sound: the ARM7 half. Written from GBATEK; no SDK code.
++//
++// The loader copies this to NWRAM slot C5 and gives the slot to the ARM7, which sees it at KZ_SND7_ARM7 (0x03128000).
++// Each store of the game's ARM7 code that writes the sound chip is replaced by a branch to a trampoline (kzSound.cpp),
++// which does the store, then calls kzSnd7Log with r0 = address, r1 = value, r2 = size (0: 1 byte, 1: 2, 2: 4).
++// The call may change r0-r3 and r12 only; the trampoline saves them.
++//
++// The log is two 32 KB slots, C6 and C7, at 0x03130000 and 0x03138000. The ARM9 owns one and the ARM7 the other, and
++// once a frame the ARM9 swaps them (maker/kzsnd.c). The ARM7 cannot read the slot registers in DS mode, so it
++// tells which slot is its own by the magic word the ARM9 writes at the start of a slot before it hands it over: a slot
++// the ARM7 does not own is not there for it (reads 0, writes are lost). A record is written before the count that
++// makes it visible; if the slot went away meanwhile, the record is written again in the other one. The ARM9 may then
++// see it twice, which is harmless: the sound chip ends up the same.
++//
++// Slot header (words): 0 magic, 1 records, 2 last line, 3 frames since handover, 4 frame (ARM9), 5 line (ARM9),
++// 6 handover number (ARM9), 7 records lost because the slot was full. Records from +32, two words each:
++// (lines since the start of the handover frame) << 12 | size << 10 | (address - 0x04000400), value.
++
++#define LOG_MAGIC   0x37535A4B      // "KZS7"
++#define LOG0        0x03130000
++#define LOG_RECORDS 4092            // (0x8000 - 32) / 8
++#define VCOUNT      0x04000006
++
++    .section ".rodata.kzSound7", "a"
++    .arch armv4t
++    .arm
++    .balign 4
++    .global kzSound7
++    .global kzSound7End
++kzSound7:
++kzSnd7Log:
++    sub r3, r0, #0x04000000
++    sub r3, r3, #0x400
++    cmp r3, #0x120                  // 0x04000400-0x0400051F only (anything below wraps to a large number)
++    bxhs lr
++    stmfd sp!, {r4-r6, lr}
++    orr r3, r3, r2, lsl #10
++    mrs r12, cpsr
++    orr r2, r12, #0x80
++    msr cpsr_c, r2                  // interrupts off: an interrupt may write the sound chip too
++    ldr r4, =LOG_MAGIC
++    ldr r0, =LOG0
++    mov r6, #2                      // at most one second try
++1:  ldr r2, [r0]
++    cmp r2, r4
++    beq 2f
++    eor r0, r0, #0x8000             // the other slot
++    ldr r2, [r0]
++    cmp r2, r4
++    bne 9f                          // neither is ours: no sender (or not yet)
++2:  ldr r5, =VCOUNT
++    ldrh r2, [r5]
++    ldr r5, [r0, #8]
++    cmp r2, r5
++    ldrlo r5, [r0, #12]             // the line went back: a new frame began
++    addlo r5, r5, #1
++    strlo r5, [r0, #12]
++    str r2, [r0, #8]
++    ldr r5, [r0, #12]
++    add r2, r2, r5, lsl #8          // line + frames * 263
++    rsb r5, r5, r5, lsl #3
++    add r2, r2, r5
++    orr r2, r3, r2, lsl #12
++    ldr r5, [r0, #4]
++    ldr lr, =LOG_RECORDS
++    cmp r5, lr
++    ldrhs r5, [r0, #28]
++    addhs r5, r5, #1
++    strhs r5, [r0, #28]
++    bhs 9f
++    add lr, r0, #32
++    add lr, lr, r5, lsl #3
++    str r2, [lr]                    // the key, then the value (stmia would store r1 first)
++    str r1, [lr, #4]
++    add r5, r5, #1
++    str r5, [r0, #4]
++    ldr r2, [r0]                    // still ours?
++    cmp r2, r4
++    beq 9f
++    subs r6, r6, #1
++    eorne r0, r0, #0x8000
++    bne 1b
++9:  msr cpsr_c, r12
++    ldmfd sp!, {r4-r6, lr}
++    bx lr
++    .pool
++    .balign 4
++kzSound7End:
++#endif
+diff --git a/arm9/source/main.cpp b/arm9/source/main.cpp
+index b5a882a..87b3fd8 100644
+--- a/arm9/source/main.cpp
++++ b/arm9/source/main.cpp
+@@ -29,6 +29,9 @@
+ #include "jumpToArm9EntryPoint.h"
+ #include "patches/homebrew/BootstubPatchCode.h"
+ #include "HomebrewBootstub.h"
++#ifdef KZ_REDRAW
++#include "kzRedraw.h"
++#endif
+ 
+ #define HANDSHAKE_PART0     0xA
+ #define HANDSHAKE_PART1     0xB
+@@ -92,6 +95,10 @@ static void clearGraphicsMemory()
+ [[gnu::noinline, gnu::section(".itcm")]]
+ static void bootArm9()
+ {
++#ifdef KZ_REDRAW
++    const bool kzInstalled = gKzRedraw.installed;   // it is in VRAM A, which goes now
++    const bool kzSound = gKzRedraw.installed && gKzRedraw.sound;
++#endif
+     mem_setVramAMapping(MEM_VRAM_AB_LCDC);
+     fastClear((void*)0x06800000, 0x20000); // VRAM A
+     mem_setVramAMapping(MEM_VRAM_AB_NONE);
+@@ -105,6 +112,14 @@ static void bootArm9()
+     if (((REG_SCFG_EXT >> 14) & 3) == 0)
+     {
+         // When switched to DS mode, disable vram extensions and lock scfg9
++#ifdef KZ_REDRAW
++        // Game sound (kzSound.h): the sender hands NWRAM slots to the ARM7 and back every frame, which needs the slot
++        // registers, so they stay open. A DSi-enhanced game still sees DS mode: SCFG_A9ROM reads NITRO BIOS
++        // (kzRedrawInstall).
++        if (kzSound)
++            REG_SCFG_EXT &= ~(1 << 13);
++        else
++#endif
+         REG_SCFG_EXT &= ~((1 << 13) | (1 << 31));
+     }
+ 
+@@ -112,6 +127,10 @@ static void bootArm9()
+     while (gfx_getVCount() == 191);
+     REG_IF = ~0u; // final clear of REG_IF bits
+     auto romHeader = (const nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.romHeader;
++#ifdef KZ_REDRAW
++    if (kzInstalled)
++        kzJumpToArm9EntryPoint((void*)(romHeader->arm9EntryAddress + 8));
++#endif
+     jumpToArm9EntryPoint((void*)romHeader->arm9EntryAddress);
+ }
+ 
+@@ -234,6 +253,18 @@ static void handleDisplayErrorCommand()
+ static void handleSwitchToDSModeCommand()
+ {
+     Arm9IoRegisterClearer().ClearTwlIoRegisters();
++#ifdef KZ_REDRAW
++    if (gKzRedraw.boost || gKzRedraw.installed)
++    {
++        if (gKzRedraw.installed)
++            kzRedrawCopyToNwram();
++        scfg_setArm9Clock(gKzRedraw.boost ? ScfgArm9Clock::Twl134MHz : ScfgArm9Clock::Nitro67MHz);
++        // as below, and NDMA (bit 16) with its interrupts (bit 8) for the sender
++        REG_SCFG_EXT = 0x83000000u | (1 << 16) | (1 << 13) | (1 << 8);
++        ipc_sendWordDirect(1);
++        return;
++    }
++#endif
+     scfg_setArm9Clock(ScfgArm9Clock::Nitro67MHz);
+     REG_SCFG_EXT = 0x83000000u | (1 << 13); // keep vram extensions on until the very end
+     ipc_sendWordDirect(1);
+@@ -353,6 +384,15 @@ static void handleArm7Command(u32 command)
+             handleBootCommand();
+             break;
+         }
++#ifdef KZ_REDRAW
++        case IPC_COMMAND_ARM9_KZ_REDRAW:
++        {
++            u32 size = receiveFromArm7();
++            kzRedrawInstall(size, receiveFromArm7() != 0);
++            ipc_sendWordDirect(1);
++            break;
++        }
++#endif
+         case IPC_COMMAND_ARM9_SETUP_HOMEBREW_BOOTSTUB:
+         {
+             u32 dldiRequiredSpace = receiveFromArm7();
+diff --git a/arm9/source/patches/PatchCodeCollection.cpp b/arm9/source/patches/PatchCodeCollection.cpp
+index 8bdad50..c16c554 100644
+--- a/arm9/source/patches/PatchCodeCollection.cpp
++++ b/arm9/source/patches/PatchCodeCollection.cpp
+@@ -42,8 +42,15 @@ PatchCodeCollection::PatchCodeEntry& PatchCodeCollection::GetOrAddSharedPatchCod
+     return *firstFreeEntry;
+ }
+ 
+-void PatchCodeCollection::CopyAllToTarget() const
++void PatchCodeCollection::CopyAllToTarget()
+ {
++    if (_lateStep)
++    {
++        auto lateStep = _lateStep;
++        _lateStep = nullptr;
++        lateStep(*this, *_lateStepHeap);
++    }
++
+     for (auto& entry : _patchCodeEntries)
+     {
+         if (entry.type == 0)
+diff --git a/arm9/source/patches/PatchCodeCollection.h b/arm9/source/patches/PatchCodeCollection.h
+index 026ce92..80cece1 100644
+--- a/arm9/source/patches/PatchCodeCollection.h
++++ b/arm9/source/patches/PatchCodeCollection.h
+@@ -52,8 +52,30 @@ public:
+         return static_cast<decltype(factoryFunction())>(entry.patchCode);
+     }
+ 
++    /// @brief Kizuna: the shared patch code of type T if the collection has it, or nullptr.
++    template <typename T> requires std::derived_from<T, PatchCode>
++    const T* FindSharedPatchCode() const
++    {
++        u32 id = GetPatchCodeId<T>();
++        for (auto& entry : _patchCodeEntries)
++        {
++            if (entry.type == id)
++                return static_cast<const T*>(entry.patchCode);
++        }
++        return nullptr;
++    }
++
++    /// @brief Kizuna: a step run by \see CopyAllToTarget before it copies, when all other patch code has its place:
++    ///        for patch code that takes only what is left of the heap and so moves nothing else.
++    using late_step_t = void (*)(PatchCodeCollection& patchCodeCollection, PatchHeap& patchHeap);
++    void SetLateStep(late_step_t lateStep, PatchHeap& patchHeap)
++    {
++        _lateStep = lateStep;
++        _lateStepHeap = &patchHeap;
++    }
++
+     /// @brief Copies all patch codes to their target location.
+-    void CopyAllToTarget() const;
++    void CopyAllToTarget();
+ 
+ private:
+     struct PatchCodeEntry
+@@ -63,6 +85,8 @@ private:
+     };
+ 
+     std::array<PatchCodeEntry, 64> _patchCodeEntries;
++    late_step_t _lateStep = nullptr;
++    PatchHeap* _lateStepHeap = nullptr;
+ 
+     void AddUniquePatchCode(PatchCode* patchCode);
+ 
+diff --git a/arm9/source/patches/PatchHeap.cpp b/arm9/source/patches/PatchHeap.cpp
+index 44e7b8f..9c29200 100644
+--- a/arm9/source/patches/PatchHeap.cpp
++++ b/arm9/source/patches/PatchHeap.cpp
+@@ -98,3 +98,14 @@ void* PatchHeap::Alloc(u32 size)
+ 
+     return result;
+ }
++
++u32 PatchHeap::GetLargestFreeBlockSize() const
++{
++    u32 largest = 0;
++    for (PatchHeapBlock* cur = _freeBlocks; cur; cur = cur->next)
++    {
++        if (cur->size > largest)
++            largest = cur->size;
++    }
++    return largest;
++}
+diff --git a/arm9/source/patches/PatchHeap.h b/arm9/source/patches/PatchHeap.h
+index 9049bda..6e92c3f 100644
+--- a/arm9/source/patches/PatchHeap.h
++++ b/arm9/source/patches/PatchHeap.h
+@@ -19,6 +19,9 @@ public:
+     /// @return A pointer to the allocated block if successful, or nullptr otherwise.
+     void* Alloc(u32 size);
+ 
++    /// @brief Returns the size of the largest free block (Kizuna capture: Alloc hangs when nothing fits).
++    u32 GetLargestFreeBlockSize() const;
++
+ private:
+     struct PatchHeapBlock
+     {
+diff --git a/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.h b/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.h
+index b67be3c..d20a168 100644
+--- a/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.h
++++ b/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.h
+@@ -10,6 +10,9 @@ extern u16 __patch_carditaskthread_mov_cardicommon_to_r4;
+ extern u16 __patch_carditaskthread_mov_command_to_r0;
+ extern u16 __patch_carditaskthread_lsls_exmemstat_bit_to_r1;
+ 
++#ifdef KZ_REDRAW
++extern u32 __patch_carditaskthread_kz_lock_on;
++#endif
+ extern u32 __patch_carditaskthread_failoffset;
+ extern u32 __patch_carditaskthread_successoffset;
+ extern u32 __patch_carditaskthread_readsave_asm_address;
+diff --git a/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.s b/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.s
+index 64a7c03..d28fd12 100644
+--- a/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.s
++++ b/arm9/source/patches/arm7/CardiTaskThreadPatchAsm.s
+@@ -20,6 +20,9 @@ __patch_carditaskthread_mov_cardicommon_to_r4:
+ .global __patch_carditaskthread_mov_command_to_r0
+ __patch_carditaskthread_mov_command_to_r0:
+     ldr r0, [r4, #4] // r0 = command
++#ifdef KZ_REDRAW
++    bl kz_lock_card
++#endif
+ 
+     ldr r1,= 0x04000204
+     ldrh r1, [r1]
+@@ -57,6 +60,18 @@ end_fail:
+ end_success:
+     ldr r0, __patch_carditaskthread_successoffset
+ end:
++#ifdef KZ_REDRAW
++    adr r3, kz_locked
++    ldr r2, [r3]
++    cmp r2, #0
++    beq 1f
++    movs r2, #0
++    str r2, [r3]
++    ldr r3,= 0x027FFFE0
++    strh r2, [r3, #4]
++    str r2, [r3]
++1:
++#endif
+     pop {r4}
+     pop {r3}
+     adds r3, r0
+@@ -103,6 +118,48 @@ read_write_verify_backup_common:
+ blx_r0:
+     bx r0
+ 
++#ifdef KZ_REDRAW
++// Kizuna redraw sender: it uses the card slot from the arm9 whenever the sdk's card lock (0x027FFFE0) is free, but the sdk
++// does not take that lock for the save, and some games ask for save writes without marking the card library as in use.
++// So take the lock here for the length of the request. Keeps r0. The sender (id 0x7F) sees another id in the lock and
++// lets go after its current block, 0.15 ms at most. When the game itself holds the lock nothing changes.
++kz_lock_card:
++    ldr r1, __patch_carditaskthread_kz_lock_on
++    cmp r1, #0
++    beq 2f
++    ldr r1,= 0x027FFFE0
++    ldr r2, [r1]
++    cmp r2, #0
++    beq 1f
++    cmp r2, #0x7F
++    bne 2f
++1:
++    adr r3, kz_locked
++    movs r2, #1
++    str r2, [r3]
++    movs r2, #0x7E
++    bx pc
++    nop
++.arm
++3:
++    swp r3, r2, [r1]
++    cmp r3, #0
++    bne 3b
++    strh r2, [r1, #4]
++    bx lr
++.thumb
++2:
++    bx lr
++
++.balign 4
++kz_locked:
++    .word 0
++
++.global __patch_carditaskthread_kz_lock_on
++__patch_carditaskthread_kz_lock_on:
++    .word 0
++#endif
++
+ .balign 4
+ 
+ .global __patch_carditaskthread_failoffset
+diff --git a/arm9/source/patches/arm7/sdk2to4/CardiTaskThreadPatch.cpp b/arm9/source/patches/arm7/sdk2to4/CardiTaskThreadPatch.cpp
+index e7e917f..ba3c6e8 100644
+--- a/arm9/source/patches/arm7/sdk2to4/CardiTaskThreadPatch.cpp
++++ b/arm9/source/patches/arm7/sdk2to4/CardiTaskThreadPatch.cpp
+@@ -1,4 +1,7 @@
+ #include "common.h"
++#ifdef KZ_REDRAW
++#include "kzRedraw.h"
++#endif
+ #include <algorithm>
+ #include <array>
+ #include "fileInfo.h"
+@@ -125,6 +128,9 @@ void CardiTaskThreadPatch::ApplyPatch(PatchContext& patchContext)
+         _saveTmpBuffer
+     );
+ 
++#ifdef KZ_REDRAW
++    __patch_carditaskthread_kz_lock_on = gKzRedraw.installed;
++#endif
+     __patch_carditaskthread_readsave_asm_address = (u32)readSavePatchCode->GetReadSaveFunction();
+     __patch_carditaskthread_writesave_asm_address = (u32)writeSavePatchCode->GetWriteSaveFunction();
+     __patch_carditaskthread_verifysave_asm_address = (u32)verifySavePatchCode->GetVerifySaveFunction();
+diff --git a/arm9/source/patches/arm7/sdk5/CardiDoTaskFromArm9Patch.cpp b/arm9/source/patches/arm7/sdk5/CardiDoTaskFromArm9Patch.cpp
+index baab8f7..379effb 100644
+--- a/arm9/source/patches/arm7/sdk5/CardiDoTaskFromArm9Patch.cpp
++++ b/arm9/source/patches/arm7/sdk5/CardiDoTaskFromArm9Patch.cpp
+@@ -1,4 +1,7 @@
+ #include "common.h"
++#ifdef KZ_REDRAW
++#include "kzRedraw.h"
++#endif
+ #include "patches/PatchContext.h"
+ #include "thumbInstructions.h"
+ #include "fileInfo.h"
+@@ -88,6 +91,9 @@ void CardiDoTaskFromArm9Patch::ApplyPatch(PatchContext& patchContext)
+         _saveTmpBuffer
+     );
+ 
++#ifdef KZ_REDRAW
++    __patch_carditaskthread_kz_lock_on = gKzRedraw.installed;
++#endif
+     __patch_carditaskthread_readsave_asm_address = (u32)readSavePatchCode->GetReadSaveFunction();
+     __patch_carditaskthread_writesave_asm_address = (u32)writeSavePatchCode->GetWriteSaveFunction();
+     __patch_carditaskthread_verifysave_asm_address = (u32)verifySavePatchCode->GetVerifySaveFunction();
+diff --git a/arm9/source/patches/platform/dspico/DSPicoLoaderPlatform.h b/arm9/source/patches/platform/dspico/DSPicoLoaderPlatform.h
+index cb10901..3f60141 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoLoaderPlatform.h
++++ b/arm9/source/patches/platform/dspico/DSPicoLoaderPlatform.h
+@@ -13,6 +13,7 @@ public:
+     {
+         return patchCodeCollection.GetOrAddSharedPatchCode([&]
+         {
++            patchCodeCollection.SetLateStep(AddReadChecks, patchHeap);
+             return new DSPicoReadSdSectorsPatchCode(patchHeap,
+                 patchCodeCollection.GetOrAddSharedPatchCode([&]
+                 {
+@@ -42,6 +43,35 @@ public:
+         });
+     }
+ 
++private:
++    /// @brief Kizuna: adds the second read of a sector that came back all FF (an answer the capture firmware dropped
++    ///        because it was late) to the readers made above. Run last and only in what is left of the patch heap:
++    ///        all other patch code stays where it would be without this (a .kzr file can hold such an address, see
++    ///        maker/pack.py), and a game with no room left boots as before, unchecked.
++    static void AddReadChecks(PatchCodeCollection& patchCodeCollection, PatchHeap& patchHeap)
++    {
++        auto read = patchCodeCollection.FindSharedPatchCode<DSPicoReadSdSectorsPatchCode>();
++        auto direct = patchCodeCollection.FindSharedPatchCode<DSPicoReadSdSectorsDirectPatchCode>();
++        if (!read || !direct)
++            return;
++        if (patchHeap.GetLargestFreeBlockSize() < SECTION_SIZE(dspico_readsdsectors_kz))
++        {
++            LOG_WARNING("No room to check card reads\n");
++            return;
++        }
++        auto check = patchCodeCollection.AddUniquePatchCode<DSPicoReadSdSectorsKzPatchCode>(patchHeap, read, direct);
++        auto poll = patchCodeCollection.FindSharedPatchCode<DSPicoReadSdSectorDmaPollSdDataReadyPatchCode>();
++        if (!poll)
++            return;
++        if (patchHeap.GetLargestFreeBlockSize() < SECTION_SIZE(dspico_readsdsectordma_kz))
++        {
++            LOG_WARNING("No room to check card reads by DMA\n");
++            return;
++        }
++        patchCodeCollection.AddUniquePatchCode<DSPicoReadSdSectorDmaKzPatchCode>(patchHeap, poll, check);
++    }
++
++public:
+     LoaderPlatformType GetPlatformType() const override { return LoaderPlatformType::Slot1; }
+ 
+     bool HasDmaSdReads() const override { return true; }
+diff --git a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.h b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.h
+index 1a55ede..1dcae0c 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.h
++++ b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.h
+@@ -12,12 +12,22 @@ extern "C" void dspico_finishReadSdSectorDma(void);
+ 
+ extern u32 dspico_readSdSectorDma_miiCardDmaCopy32Ptr;
+ extern u32 dspico_readSdSectorDma_pollSdDataReadyPtr;
++extern u32 dspico_readSdSectorDma_finishPollPtr;
++
++DEFINE_SECTION_SYMBOLS(dspico_readsdsectordma_kz);
++extern "C" void dspico_readSdSectorDma_kzPoll(void);
++extern "C" void dspico_readSdSectorDma_kzFinishPoll(void);
++extern u32 dspico_readSdSectorDma_kz_pollSdDataReadyPtr;
++extern u32 dspico_readSdSectorDma_kz_checkSdSectorPtr;
+ 
+ class DSPicoReadSdSectorDmaPollSdDataReadyPatchCode : public PatchCode
+ {
+ public:
+     explicit DSPicoReadSdSectorDmaPollSdDataReadyPatchCode(PatchHeap& patchHeap)
+-        : PatchCode(SECTION_START(dspico_readsdsectordma_pollSdDataReady), SECTION_SIZE(dspico_readsdsectordma_pollSdDataReady), patchHeap) { }
++        : PatchCode(SECTION_START(dspico_readsdsectordma_pollSdDataReady), SECTION_SIZE(dspico_readsdsectordma_pollSdDataReady), patchHeap)
++    {
++        dspico_readSdSectorDma_finishPollPtr = (u32)GetPollSdDataReadyFunction();
++    }
+ 
+     const void* GetPollSdDataReadyFunction() const
+     {
+@@ -55,3 +65,19 @@ public:
+ private:
+     const ReadSectorsDmaFinishFunc _sdReadDmaFinishFunc;
+ };
++
++/// @brief Kizuna: the look at each sector a DMA read fetched (see DSPicoReadSdSectorsKzPatchCode). Made last.
++class DSPicoReadSdSectorDmaKzPatchCode : public PatchCode
++{
++public:
++    DSPicoReadSdSectorDmaKzPatchCode(PatchHeap& patchHeap,
++        const DSPicoReadSdSectorDmaPollSdDataReadyPatchCode* pollSdDataReadyPatchCode,
++        const DSPicoReadSdSectorsKzPatchCode* readSdSectorsKzPatchCode)
++        : PatchCode(SECTION_START(dspico_readsdsectordma_kz), SECTION_SIZE(dspico_readsdsectordma_kz), patchHeap)
++    {
++        dspico_readSdSectorDma_kz_pollSdDataReadyPtr = (u32)pollSdDataReadyPatchCode->GetPollSdDataReadyFunction();
++        dspico_readSdSectorDma_kz_checkSdSectorPtr = (u32)readSdSectorsKzPatchCode->GetCheckSectorFunction();
++        dspico_readSdSectorDma_pollSdDataReadyPtr = (u32)GetAddressAtTarget((void*)dspico_readSdSectorDma_kzPoll);
++        dspico_readSdSectorDma_finishPollPtr = (u32)GetAddressAtTarget((void*)dspico_readSdSectorDma_kzFinishPoll);
++    }
++};
+diff --git a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.s b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.s
+index 5e50902..c1dccfa 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.s
++++ b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorDmaPatchCode.s
+@@ -57,7 +57,8 @@ readDataWithDma:
+     movs r0, #0xE5
+     str r0, [r4, #0x10] // E5 00 00 00
+ 
+-    ldr r0,= 0xA1444000
++    // Kizuna: with a gap of 0x20 clocks before the answer, see DSPicoReadSdSectorsPatchCode.s
++    ldr r0,= 0xA1444020
+ 
+     movs r1, #0xC0
+     strb r1, [r4, #0x9] // select rom mode, with irq
+@@ -103,7 +104,7 @@ dspico_readSdSectorDma_pollSdDataReady:
+     str r3, [r4, #0x10] // E4 00 00 00
+ 
+     // card_romStartXfer
+-    ldr r3,= 0xA7446000
++    ldr r3,= 0xA7446020 // Kizuna: with the gap
+     str r3, [r4, #0xC] // REG_MCCNT1 = MCCNT1_ENABLE | settings;
+ 
+ 1:
+@@ -112,24 +113,105 @@ dspico_readSdSectorDma_pollSdDataReady:
+     bcc 1b
+ 
+     ldr r3, [r5] // [0x04100010]
+-    cmp r3, #0
+-    beq dspico_readSdSectorDma_pollSdDataReady
++    // Kizuna: ready only on exactly 1. An E4 the card did not answer in time reads FFFFFFFF, which is not ready.
++    cmp r3, #1
++    bne dspico_readSdSectorDma_pollSdDataReady
+     bx lr
+ 
++// Kizuna: the poll at the end goes through a pointer, so that the look at the last sector can be put in front of it
++// (dspico_readsdsectordma_kz). This section keeps its size to the byte: other patch code must stay where it was.
+ .global dspico_finishReadSdSectorDma
+ .type dspico_finishReadSdSectorDma, %function
+ dspico_finishReadSdSectorDma:
+     push {r4,r5,lr}
+-    ldr r4,= 0x04000198
+-    ldr r5,= 0x04100010
++    adr r5, dspico_readSdSectorDma_finishPollPtr
++    ldmia r5, {r3,r4,r5} // the poll, regBase, cardDataRegAddress
+ 
+-    movs r3, #0x80
+-    strb r3, [r4, #0x9] // select rom mode, without irq
++    movs r0, #0x80
++    strb r0, [r4, #0x9] // select rom mode, without irq
+ 
+-    bl dspico_readSdSectorDma_pollSdDataReady
++    blx r3
+     pop {r4,r5,pc}
+ 
+ .balign 4
+ 
+ .pool
++
++.global dspico_readSdSectorDma_finishPollPtr
++dspico_readSdSectorDma_finishPollPtr:
++    .word 0
++    .word 0x04000198
++    .word 0x04100010
++
++// Kizuna: see dspico_readSdSectorsDirectChecked. The DMA puts a sector the firmware dropped in the game's memory as
++// all FF. So before the next sector is waited for, and when the read ends, the sector fetched last is looked at and,
++// if it is all FF, read again by the CPU. Put in the patch heap last, like the look itself.
++.section "dspico_readsdsectordma_kz", "ax"
++.thumb
++
++// Called by dspico_readSdSectorDma in place of the poll: r0 = the sector asked for, r4 and r5 as for the poll, and
++// where the sector goes is the second word on the stack. Keeps r0-r2 and r4-r7.
++.global dspico_readSdSectorDma_kzPoll
++.type dspico_readSdSectorDma_kzPoll, %function
++dspico_readSdSectorDma_kzPoll:
++    push {r0-r2,lr}
++    adr r2, dspico_readSdSectorDma_kz_last
++    ldr r1, [r2] // where the last sector went, 0: none
++    ldr r3, [r2, #4] // its number
++    adds r3, #1
++    cmp r1, #0
++    beq 1f
++    cmp r3, r0
++    bne 1f
++    // The firmware has the sector after it ready, or is fetching it; after the second read it is there again.
++    subs r0, r3, #1
++    ldr r3, dspico_readSdSectorDma_kz_checkSdSectorPtr
++    bl 9f
++1:
++    ldr r0, [sp]
++    ldr r3, [sp, #20]
++    adr r2, dspico_readSdSectorDma_kz_last
++    str r3, [r2]
++    str r0, [r2, #4]
++    pop {r0-r2}
++    ldr r3, dspico_readSdSectorDma_kz_pollSdDataReadyPtr
++    bl 9f
++    pop {pc}
++
++// Called by dspico_finishReadSdSectorDma in place of the poll.
++.global dspico_readSdSectorDma_kzFinishPoll
++.type dspico_readSdSectorDma_kzFinishPoll, %function
++dspico_readSdSectorDma_kzFinishPoll:
++    push {lr}
++    adr r2, dspico_readSdSectorDma_kz_last
++    ldr r1, [r2]
++    cmp r1, #0
++    beq 1f
++    ldr r0, [r2, #4]
++    movs r3, #0
++    str r3, [r2] // none follows
++    ldr r3, dspico_readSdSectorDma_kz_checkSdSectorPtr
++    bl 9f
++1:
++    ldr r3, dspico_readSdSectorDma_kz_pollSdDataReadyPtr
++    bl 9f
++    pop {pc}
++
++9:
++    bx r3
++
++.balign 4
++
++dspico_readSdSectorDma_kz_last:
++    .word 0
++    .word 0 // its sector
++
++.global dspico_readSdSectorDma_kz_pollSdDataReadyPtr
++dspico_readSdSectorDma_kz_pollSdDataReadyPtr:
++    .word 0
++
++.global dspico_readSdSectorDma_kz_checkSdSectorPtr
++dspico_readSdSectorDma_kz_checkSdSectorPtr:
++    .word 0
++
+ .end
+diff --git a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.h b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.h
+index d5263a9..3562401 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.h
++++ b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.h
+@@ -37,3 +37,31 @@ public:
+         return (const ReadSectorsFunc)GetAddressAtTarget((void*)dspico_readSdSectors);
+     }
+ };
++
++DEFINE_SECTION_SYMBOLS(dspico_readsdsectors_kz);
++
++extern "C" void dspico_readSdSectorsDirectChecked();
++extern "C" void dspico_checkSdSector(u32 sector, void* data);
++extern u32 dspico_readsdsectors_kz_directAddress;
++extern u32 dspico_readsdsectors_kz_readAddress;
++
++/// @brief Kizuna: makes the reader above read a sector again when it came back all FF, which is what the DS gets
++///        when the capture firmware drops a late answer. Made last, when the other patch code has its place.
++class DSPicoReadSdSectorsKzPatchCode : public PatchCode
++{
++public:
++    DSPicoReadSdSectorsKzPatchCode(PatchHeap& patchHeap, const DSPicoReadSdSectorsPatchCode* readSdSectorsPatchCode,
++        const DSPicoReadSdSectorsDirectPatchCode* readSdSectorsDirectPatchCode)
++        : PatchCode(SECTION_START(dspico_readsdsectors_kz), SECTION_SIZE(dspico_readsdsectors_kz), patchHeap)
++    {
++        dspico_readsdsectors_kz_directAddress = (u32)readSdSectorsDirectPatchCode->GetReadSdSectorsDirectFunction();
++        dspico_readsdsectors_kz_readAddress = (u32)readSdSectorsPatchCode->GetReadSectorsFunction();
++        dspico_readsdsectors_readDirectAddress = (u32)GetAddressAtTarget((void*)dspico_readSdSectorsDirectChecked);
++    }
++
++    /// @brief The look at one sector that is in memory already.
++    const void* GetCheckSectorFunction() const
++    {
++        return GetAddressAtTarget((void*)dspico_checkSdSector);
++    }
++};
+diff --git a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.s b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.s
+index b9b268d..ddb21a5 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.s
++++ b/arm9/source/patches/platform/dspico/DSPicoReadSdSectorsPatchCode.s
+@@ -65,7 +65,10 @@ dspico_readSdSectorsDirect:
+     movs r0, #0
+     str r0, [r2, #0x14] // 00 00 00 00
+ 
+-    ldr r0,= 0xA1444000
++// Kizuna: every answer is asked for after a gap of 0x20 clocks (latency1, 4.8 us at 6.7 MHz; about 3 % of a sector's
++// time). The capture firmware answers from an interrupt that USB work can hold up by more than the 0.6 us it has
++// without a gap; an answer that would come too late is not sent at all, and the DS reads FF.
++    ldr r0,= 0xA1444020
+ 
+     // card_romStartXfer
+ 3:
+@@ -103,7 +106,7 @@ poll_read_done:
+     str r1, [r2, #0x14] // 00 00 00 00
+ 
+     // card_romStartXfer
+-    ldr r1,= 0xA7446000
++    ldr r1,= 0xA7446020 // with the gap, see above
+     str r1, [r2, #0xC] // REG_MCCNT1 = MCCNT1_ENABLE | settings;
+ 
+ 4:
+@@ -114,8 +117,9 @@ poll_read_done:
+     movs r1, #0x41
+     lsls r1, r1, #20 // 0x04100000
+     ldr r1, [r1, #0x10]
+-    cmp r1, #0
+-    beq poll_read_done
++    // Kizuna: ready only on exactly 1. An E4 the card did not answer in time reads FFFFFFFF, which is not ready.
++    cmp r1, #1
++    bne poll_read_done
+ 
+     cmp r6, #0
+     bne 1b
+@@ -126,4 +130,97 @@ poll_read_done:
+ 
+ .pool
+ 
+-.end
+\ No newline at end of file
++// Kizuna: the capture firmware (s11 and later) does not send an answer that would come too late. The DS then reads FF
++// for the whole sector, the firmware moves on to the next one, and nothing tells the reader. So every sector read is
++// looked at, and one that is all FF is read again, twice at most: a sector that really is all FF costs two more reads
++// and is then taken.
++// This section is put in the patch heap last, in what is left (see DSPicoLoaderPlatform.h): the sections above keep
++// their sizes and places, and where nothing is left the reads stay unchecked.
++.section "dspico_readsdsectors_kz", "ax"
++.thumb
++
++// Called by dspico_readSdSectors in place of dspico_readSdSectorsDirect:
++// r4 = sector, r5 = dst, r6 = sector count, r2 = card registers; r7 is free; leaves r0-r3 as the plain read does.
++.global dspico_readSdSectorsDirectChecked
++.type dspico_readSdSectorsDirectChecked, %function
++dspico_readSdSectorsDirectChecked:
++    ldr r3, dspico_readsdsectors_kz_directAddress
++    adr r0, dspico_readsdsectors_kz_busy
++    ldr r0, [r0]
++    cmp r0, #0
++    bne 9f // this is our own second read: no look at it here
++    push {r4,r5,r6,lr}
++    bl 9f
++    pop {r4,r5,r6}
++    bl dspico_readsdsectors_kz_look
++    pop {pc}
++
++// r0 = sector, r1 = where it is in memory. Reads it again if it is all FF. Keeps r4-r7.
++.global dspico_checkSdSector
++.type dspico_checkSdSector, %function
++dspico_checkSdSector:
++    push {r4-r7,lr}
++    movs r4, r0
++    movs r5, r1
++    movs r6, #1
++    bl dspico_readsdsectors_kz_look
++    pop {r4-r7,pc}
++
++// r4 = first sector, r5 = where it is, r6 = count. Keeps r0-r3; changes r4-r7.
++dspico_readsdsectors_kz_look:
++    push {r0-r3,lr}
++    cmp r6, #0
++    beq 5f
++1:
++    movs r7, #2 // times a sector is read again
++2:
++    movs r2, #127
++    lsls r2, r2, #2
++3:
++    ldr r0, [r5, r2]
++    adds r0, #1
++    bne 4f // a word that is not FFFFFFFF: the sector came
++    subs r2, #4
++    bpl 3b
++
++    cmp r7, #0
++    beq 4f
++    subs r7, #1
++    adr r3, dspico_readsdsectors_kz_busy
++    str r3, [r3]
++    movs r0, r4
++    movs r1, r5
++    movs r2, #1
++    ldr r3, dspico_readsdsectors_kz_readAddress
++    bl 9f // dspico_readSdSectors(sector, dst, 1)
++    adr r3, dspico_readsdsectors_kz_busy
++    movs r0, #0
++    str r0, [r3]
++    b 2b
++4:
++    adds r4, #1
++    movs r0, #1
++    lsls r0, r0, #9
++    adds r5, r5, r0
++    subs r6, #1
++    bne 1b
++5:
++    pop {r0-r3,pc}
++
++9:
++    bx r3
++
++.balign 4
++
++.global dspico_readsdsectors_kz_directAddress
++dspico_readsdsectors_kz_directAddress:
++    .word 0
++
++.global dspico_readsdsectors_kz_readAddress
++dspico_readsdsectors_kz_readAddress:
++    .word 0
++
++dspico_readsdsectors_kz_busy:
++    .word 0
++
++.end
+diff --git a/arm9/source/patches/platform/dspico/DSPicoWriteSdSectorsPatchCode.s b/arm9/source/patches/platform/dspico/DSPicoWriteSdSectorsPatchCode.s
+index 107f641..1132997 100644
+--- a/arm9/source/patches/platform/dspico/DSPicoWriteSdSectorsPatchCode.s
++++ b/arm9/source/patches/platform/dspico/DSPicoWriteSdSectorsPatchCode.s
+@@ -63,8 +63,9 @@ poll_write_done:
+     bcc 4b
+ 
+     ldr r7, [r1, #0x10]
+-    cmp r7, #0
+-    beq poll_write_done
++    // Kizuna: ready only on exactly 1. An E4 the card did not answer in time reads FFFFFFFF, which is not ready.
++    cmp r7, #1
++    bne poll_write_done
+ 
+     adds r4, #1
+     subs r6, #1
+@@ -77,14 +78,15 @@ poll_write_done:
+ write_cmd_rev:
+     .word 0x9B0DE1F6
+ 
++// Kizuna: with a gap of 0x20 clocks before the data and the answer, see DSPicoReadSdSectorsPatchCode.s
+ write_cmd_settings:
+-    .word 0xE1486000
++    .word 0xE1486020
+ 
+ reg_base:
+     .word 0x04000198
+ 
+ write_poll_settings:
+-    .word 0xA7446000
++    .word 0xA7446020
+ 
+ .pool
+ 
+diff --git a/common/ipcCommands.h b/common/ipcCommands.h
+index 8809fd5..246234a 100644
+--- a/common/ipcCommands.h
++++ b/common/ipcCommands.h
+@@ -13,3 +13,4 @@
+ #define IPC_COMMAND_ARM9_SWITCH_TO_DS_MODE          0xD
+ #define IPC_COMMAND_ARM9_BOOT                       0xF
+ #define IPC_COMMAND_ARM9_SETUP_HOMEBREW_BOOTSTUB    0x10
++#define IPC_COMMAND_ARM9_KZ_REDRAW                  0x11    // KZ_REDRAW builds: install the DSi redraw sender
+diff --git a/common/kzRedrawFile.h b/common/kzRedrawFile.h
+new file mode 100644
+index 0000000..ca2ce7c
+--- /dev/null
++++ b/common/kzRedrawFile.h
+@@ -0,0 +1,47 @@
++#pragma once
++/* Kizuna redraw sender for the DSi: the per-game file /_pico/redraw/GAME.kzr, made by
++ * maker/pack.py. The ARM7 reads it into the DSi's extra main memory; the ARM9 (kzRedraw.cpp) installs it.
++ *
++ * Version 2 holds no words of the game: wherever the sender needs one
++ * (an instruction it moved, a constant of a moved function), the file has a hole, and the loader fills it from the game
++ * it has just loaded. The file is for one game version: arm9Hash is the hash of the unpacked ARM9 program (KZR_HASH), and
++ * with any other the game starts as with the stock loader. That hash also stands for every word the ARM9 holes and patches
++ * expect. Holes and patches in overlays are in a table in NWRAM (one of the sections) for maker/overlay.S, which
++ * checks the hash of each overlay the same way. */
++#define KZR_FILE_ADDRESS    0x02800000
++#define KZR_FILE_MAX        0x000C0000
++#define KZR_MAGIC           0x47525A4B      // "KZRG"
++#define KZR_VERSION         2
++#define KZR_FLAG_BOOST      1               // run the ARM9 at 133 MHz
++#define KZR_FLAG_SOUND      2               // the sender takes the game's sound (kzSound.h): its queue leaves NWRAM-C slots 5-7 free
++
++/* FNV-1a over the little-endian words of `bytes` (rounded down to words), then the length; maker/ndsrom.py kzhash. */
++#define KZR_HASH_START      0x811C9DC5u
++#define KZR_HASH_PRIME      0x01000193u
++
++struct kzr_header_t
++{
++    u32 magic, version, gameCode, flags;
++    u32 entry;                              // the game's ARM9 entry point: its first two words are replaced
++    u32 arm9Hash, arm9Size;                 // the game version: the unpacked ARM9 program as the loader has it
++    u32 sectionCount, sectionOffset;        // kzr_section_t: what goes into NWRAM
++    u32 patchCount, patchOffset;            // kzr_patch_t, in the ARM9 program
++    u32 holeCount, holeOffset;              // kzr_hole_t, whose source is in the ARM9 program
++    u32 checksum;                           // sum of all words of the file, with this one as 0
++};
++struct kzr_section_t { u32 address, size, offset; };
++// address: bit 0 = 4 bytes (else 2)
++struct kzr_patch_t { u32 address, newValue; };
++// count units of 4 bytes (dst bit 0) or 2 from the game at src to dst (an NWRAM address inside a section). A 4-byte unit
++// takes the bits of mask from the game and keeps the others; a 2-byte unit is all the game's.
++struct kzr_hole_t { u32 dst, src, count, mask; };
++
++/* What the loader tells the page when it has a file for the game but starts it without capture (kzRedraw.cpp): one
++ * packet with a record that every reader already skips, 'D' (a DMA, for the record only) with mode KZR_STATUS_MODE:
++ * 'D' << 24 | KZR_STATUS_MODE << 16 | reason, game code, hash of the game's ARM9 program, hash the file is for. */
++#define KZR_STATUS_MODE         0xFE
++#define KZR_STATUS_VERSION      1           // another version of the game: "this version of the game isn't supported yet"
++#define KZR_STATUS_BAD_FILE     2           // the file is damaged, of another format, or not for this game code
++#define KZR_STATUS_STARTUP      3           // the game's start-up code is not what the file expects
++#define KZR_STATUS_NO_AP_LIST   4           // the card has no /_pico/aplist.bin: a game with anti-piracy code would crash
++                                            // once patched, so it starts without capture

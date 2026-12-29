@@ -1,0 +1,241 @@
+# scene title
+run 3400
+press A
+run 400
+press A
+run 300
+press A
+run 600
+run 60
+# scene overworld
+run 60
+hold LEFT 16
+hold RIGHT 16
+run 60
+# scene party
+press X
+run 90
+press A
+run 150
+press A
+run 60
+press A
+run 150
+press RIGHT
+run 60
+press RIGHT
+run 60
+press RIGHT
+run 60
+press B
+run 120
+press B
+run 120
+# scene bag
+press DOWN
+run 20
+press A
+run 150
+press RIGHT
+run 40
+press RIGHT
+run 40
+press RIGHT
+run 40
+press B
+run 120
+# scene menu3
+press DOWN
+run 20
+press A
+run 150
+press A
+run 90
+press B
+run 120
+press B
+run 90
+# scene grass
+hold RIGHT 16
+hold UP 32
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+hold UP 16
+hold DOWN 16
+run 120
+# scene battle
+press B
+run 200
+press DOWN
+run 20
+press LEFT
+run 20
+press LEFT
+run 20
+press A
+run 120
+press A
+run 90
+press B
+run 60
+press B
+run 90
+press RIGHT
+run 20
+press RIGHT
+run 20
+press A
+run 150
+press A
+run 60
+press B
+run 40
+press B
+run 90
+press UP
+run 20
+press A
+run 60
+press A
+run 400
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+press A
+run 100
+run 200
+hold LEFT 48
+hold RIGHT 48
+run 60
+run 120

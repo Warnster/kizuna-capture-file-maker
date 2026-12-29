@@ -1,0 +1,10 @@
+press A
+run 300
+press A
+run 300
+press A
+run 300
+press A
+run 300
+press A
+run 300

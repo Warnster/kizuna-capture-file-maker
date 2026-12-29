@@ -1,0 +1,88 @@
+# scene title
+run 600
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+press A
+run 150
+# scene overworld
+run 60
+hold LEFT 16
+hold RIGHT 16
+run 60
+# scene menu
+press X
+run 90
+# scene party
+tap 64 44
+run 150
+press A
+run 90
+# scene summary
+press A
+run 150
+press RIGHT
+run 60
+press RIGHT
+run 60
+press B
+run 120
+press B
+run 120
+press B
+run 120
+# scene bag
+press X
+run 90
+tap 64 92
+run 150
+press RIGHT
+run 40
+press RIGHT
+run 40
+press RIGHT
+run 40
+press B
+run 120
+# scene card
+tap 188 92
+run 150
+press A
+run 90
+press B
+run 120
+# scene options
+tap 188 140
+run 150
+press DOWN
+run 30
+press B
+run 120
+# scene dex
+tap 188 44
+run 150
+press A
+run 120
+press B
+run 90
+press B
+run 120
+# scene walk
+press B
+run 60
+hold DOWN 48
+hold RIGHT 48
+hold UP 48
+hold LEFT 48
+run 60
